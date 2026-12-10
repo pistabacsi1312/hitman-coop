@@ -160,6 +160,7 @@ void SdkWorld::OnSceneCleared() {
     m_BackItemSent.clear();
     m_BackItemSentAt = -100.0;
     m_StandInItemsOff = false;
+    m_StandInTickets.clear();
     WorldScript::Clear();
     m_ScriptRefs.clear();
     m_NpcPins.clear();
@@ -213,6 +214,8 @@ void SdkWorld::OnSceneCleared() {
     m_Bodies.clear();
     m_MovedBodies.clear();
     m_DownForPartner.clear();
+    m_ResendBodies = false;
+    m_KillTries.clear();
     m_BodyDragTestId = 0;
     // The scene owns the copies the stand-in carries and frees them with the stand-in (the slots
     // were reset above, keeping only what the partner holds: asked for again in the next mission).
@@ -2108,6 +2111,12 @@ bool SdkWorld::PacifyForPartner(ZActor* p_Actor) {
     return Hooks::ZActor_YouGotHit->Call(static_cast<IBaseCharacter*>(p_Actor), *static_cast<const SHitInfo*>(s_Hit.Data()));
 }
 
+// The game's own flag for the mission's targets (as the marks and the target assist read it).
+bool SdkWorld::IsTarget(uint64_t p_Id) const {
+    const auto s_Actor = m_NpcsById.find(p_Id);
+    return s_Actor != m_NpcsById.end() && s_Actor->second && s_Actor->second->m_bContractTarget;
+}
+
 bool SdkWorld::KilledHere(uint64_t p_Id) const {
     const auto s_Actor = m_NpcsById.find(p_Id);
 
@@ -2638,6 +2647,8 @@ void SdkWorld::ApplyPartnerOutfit() {
 
     if (!s_KitPtr) {
         Logger::Warn("[HitmanCoop] Partner outfit {} is not known here.", s_Use.repositoryId);
+        CoopLog::Fmt(coop::LogLevel::Warn, "partner", "the partner's outfit %s isn't loaded in this mission here: the stand-in keeps %s",
+            s_Use.repositoryId.c_str(), m_StandInWears.c_str());
         m_StandInWears += " (partner's " + s_Use.repositoryId + " not known here)";
         return;
     }
@@ -2663,6 +2674,19 @@ void SdkWorld::ApplyPartnerOutfit() {
         static_cast<size_t>(s_Variation) >= s_HeroType->m_pInterfaceRef->m_aVariations.size())
         s_Variation = 0;
 
+    // Never one of 47's suits (see StandInOutfit): keep what it wears. Checked before the kit's
+    // "Actor" variations are pointed at 47's: returning after that left them pointing there for
+    // good, so every NPC dressed in that kit later wore 47's head.
+    if (s_Kit->m_bIsHitmanSuit && !m_HeroSuitStandIn) {
+        CoopLog::Fmt(coop::LogLevel::Info, "partner", "partner wears 47's suit %s: no NPC outfit to stand in for it here, the stand-in keeps %s",
+            m_PartnerOutfit.repositoryId.c_str(), m_StandInWears.c_str());
+
+        if (m_Trace)
+            m_Trace("partner: no NPC outfit to stand in for 47's suit here, keeping the current one");
+
+        return;
+    }
+
     std::vector<ZRuntimeResourceID> s_Original;
 
     const bool s_UseHero = s_ActorType->m_pInterfaceRef && s_HeroType->m_pInterfaceRef;
@@ -2681,16 +2705,10 @@ void SdkWorld::ApplyPartnerOutfit() {
         }
     }
 
-    // Never one of 47's suits (see StandInOutfit): keep what it wears.
-    if (s_Kit->m_bIsHitmanSuit && !m_HeroSuitStandIn) {
-        if (m_Trace)
-            m_Trace("partner: no NPC outfit to stand in for 47's suit here, keeping the current one");
-
-        return;
-    }
-
     Functions::ZActor_SetOutfit->Call(m_PartnerActor, s_KitRef, s_Use.charset, s_Variation, false);
     m_StandInWears = s_Use.repositoryId;
+    CoopLog::Fmt(coop::LogLevel::Info, "partner", "outfit changed: partner wears %s (charset %d, variation %d), the stand-in %s (variation %d)",
+        m_PartnerOutfit.repositoryId.c_str(), m_PartnerOutfit.charset, m_PartnerOutfit.variation, s_Use.repositoryId.c_str(), s_Variation);
 
     // A player looked for 47 in his suit and took the stand-in for one of the crowd: told once a
     // mission.
@@ -3224,8 +3242,25 @@ void SdkWorld::KillNpc(uint64_t p_Id) {
         return;
     }
 
-    if (!s_Actor || !s_Actor->IsAlive())
+    if (!s_Actor) {
+        CoopLog::Fmt(coop::LogLevel::Info, "kill", "%016llx: the partner's kill can't be applied yet: no such NPC here (tried again)",
+            static_cast<unsigned long long>(p_Id));
         return;
+    }
+
+    if (!s_Actor->IsAlive())
+        return;
+
+    // The session calls again while it stays alive (see Session::ApplyPartnerKill). A target in a
+    // scripted act (on a stage, in a cutscene, mid-conversation) may not take a kill with an impact
+    // animation: each try goes another way, ending with no ragdoll at all.
+    static constexpr EDeathBehavior c_Ways[] = { EDeathBehavior::eDB_IMPACT_ANIM, EDeathBehavior::eDB_NO_IMPACT_ANIM,
+        EDeathBehavior::eDB_NO_VELOCITY, EDeathBehavior::eDB_NO_RAGDOLL };
+    const int s_Try = m_KillTries[p_Id]++;
+    const EDeathBehavior s_Way = c_Ways[std::min(s_Try, 3)];
+
+    CoopLog::Fmt(coop::LogLevel::Info, "kill", "%s killed here for the partner (try %d, death behaviour %d)", s_Actor->m_sActorName.c_str(),
+        s_Try + 1, static_cast<int>(s_Way));
 
     if (m_Trace) {
         char s_Text[96];
@@ -3234,7 +3269,7 @@ void SdkWorld::KillNpc(uint64_t p_Id) {
     }
 
     m_DownForPartner.insert(p_Id);
-    KillForPartner(s_Actor, EDamageEvent::eDE_UNDEFINED, EDeathBehavior::eDB_IMPACT_ANIM);
+    KillForPartner(s_Actor, EDamageEvent::eDE_UNDEFINED, s_Way);
 }
 
 void SdkWorld::KillForPartner(ZActor* p_Actor, EDamageEvent p_Event, EDeathBehavior p_Behavior) {
@@ -4626,9 +4661,52 @@ void SdkWorld::UpdateBodyDragTest() {
     HoldBody(m_BodyDragTestId, s_Actor, s_Xf);
 }
 
+// A partner who (re)joined mid-mission started it over: their copies of our dead and knocked-out
+// NPCs fell wherever those stood at the start, and their guards found bodies where ours had none.
+// Each of our bodies, where it lies now and whether it is put away, as a move the partner's game
+// follows (see ApplyPeerBody: moved there, or hidden there).
+void SdkWorld::ResendAllBodies(std::vector<coop::ItemChange>& p_Out) {
+    size_t s_Told = 0;
+
+    for (const auto& [s_Id, s_Actor] : m_NpcsById) {
+        coop::Transform s_Xf;
+
+        // In our 47's hands: told as usual once it is let go.
+        if (!s_Actor || !ActorDown(s_Actor) || s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped || !ActorTransform(s_Actor, s_Xf))
+            continue;
+
+        const bool s_Hidden = s_Actor->m_bBodyHidden;
+        auto& s_Body = m_Bodies[s_Id];
+        s_Body.agreed = s_Body.last = s_Xf.pos;
+        s_Body.hidden = s_Hidden;
+        s_Body.handled = false;
+        p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | (s_Hidden ? coop::ItemFlag_BodyHidden : 0)), s_Xf });
+        ++s_Told;
+    }
+
+    // Put away and then taken out of the mission by the game: hidden where it was last seen.
+    for (const auto& [s_Id, s_Body] : m_Bodies) {
+        if (!s_Body.gone || m_NpcsById.contains(s_Id))
+            continue;
+
+        coop::Transform s_Where;
+        s_Where.pos = s_Body.agreed;
+        p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | coop::ItemFlag_BodyHidden), s_Where });
+        ++s_Told;
+    }
+
+    if (m_Trace)
+        m_Trace("body: " + std::to_string(s_Told) + " bodies told to the partner again (they joined mid-mission)");
+}
+
 void SdkWorld::CollectBodyChanges(std::vector<coop::ItemChange>& p_Out) {
     if (m_NpcsById.empty())
         return;
+
+    if (m_ResendBodies) {
+        m_ResendBodies = false;
+        ResendAllBodies(p_Out);
+    }
 
     for (const auto& [s_Id, s_Actor] : m_NpcsById) {
         coop::Transform s_Xf;
@@ -5268,8 +5346,22 @@ void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
 
     // Asked for already: the copy is on its way (a few frames while its resource loads). One that
     // never came in 5 s is let go of (its late answer is ignored, see OnStandInItemCreated).
-    if (p_Slot.ticket && m_Now - p_Slot.askedAt < 5.0)
+    // Come already and waiting for the other slot's (see FinalizeStandInPending): not given up.
+    if (p_Slot.ticket && (p_Slot.arrived || m_Now - p_Slot.askedAt < 5.0))
         return;
+
+    if (p_Slot.ticket) {
+        // Given up on: its entry leaves the stand-in's pending list too. Left there with no item,
+        // the game's next attach read it and faulted (hitman3+0xcac02 reading 0x0, from
+        // FinalizePendingItems: a player's crash report, 0.15.0), and the stand-in carried nothing
+        // for the rest of the mission.
+        p_Slot.ticket = 0;
+        p_Slot.arrived = false;
+        PruneStandInPending();
+
+        // The other slot's item may have been waiting on this one (see OnStandInItemCreated).
+        FinalizeStandInPending();
+    }
 
     p_Slot.ticket = 0;
 
@@ -5315,8 +5407,10 @@ void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
     s_Pending.m_bLeftHand = false;
     s_Pending.m_bWeapon = p_Slot.weapon;
     m_PartnerActor->m_pInventoryHandler->m_aPendingItems.push_back(s_Pending);
+    m_StandInTickets.insert(s_Ticket);
 
     p_Slot.ticket = s_Ticket;
+    p_Slot.arrived = false;
     p_Slot.askedAt = m_Now;
     p_Slot.shown = s_Want;
 
@@ -5328,24 +5422,109 @@ void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_I
     StandInSlot* s_Slot = p_Ticket == m_HandSlot.ticket ? &m_HandSlot : p_Ticket == m_BackSlot.ticket ? &m_BackSlot : nullptr;
 
     if (!m_PartnerActor || !m_PartnerActor->m_pInventoryHandler || !p_Ticket || !s_Slot) {
-        // Given up on (or the stand-in gone): not left lying at the world's origin.
+        // Given up on (or the stand-in gone): not left lying at the world's origin, and its entry
+        // (if one is still there) not left pending with no item.
         if (p_Item.m_entityRef && Globals::WorldInventory)
             Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
 
+        if (m_PartnerActor && m_PartnerActor->m_pInventoryHandler)
+            PruneStandInPending();
+
         return;
     }
+
+    bool s_Found = false;
 
     for (auto& s_Pending : m_PartnerActor->m_pInventoryHandler->m_aPendingItems) {
         if (s_Pending.m_nTicket == p_Ticket) {
             s_Pending.m_rItem = TEntityRef<IItem>(p_Item.m_entityRef);
             s_Slot->item = s_Pending.m_rItem;
+            s_Found = true;
             break;
         }
     }
 
+    // Its entry is gone (the game's own attach ran meanwhile, or the list was cleared): nothing to
+    // attach it to, so it isn't made at all, and the slot asks again.
+    if (!s_Found || !p_Item.m_entityRef) {
+        if (p_Item.m_entityRef && Globals::WorldInventory)
+            Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
+
+        s_Slot->ticket = 0;
+        s_Slot->arrived = false;
+        s_Slot->item = {};
+        s_Slot->failedAt = m_Now; // asked again in 10 s, not every frame
+        s_Slot->failedFor = s_Slot->shown;
+        s_Slot->shown.clear();
+        PruneStandInPending();
+        BlackBox::Note("standin", "item for ticket %u came with no pending entry (or no item): asked again later", p_Ticket);
+        return;
+    }
+
+    s_Slot->arrived = true;
     BlackBox::Note("standin", "attaching %s (%s, attach %d, weapon %d)", s_Slot->shown.c_str(),
         s_Slot == &m_BackSlot ? "back" : "hand", s_Slot->attach, s_Slot->weapon ? 1 : 0);
     m_StandInChangedAt = m_Now;
+
+    PruneStandInPending();
+    FinalizeStandInPending();
+}
+
+void SdkWorld::PruneStandInPending() {
+    if (!m_PartnerActor || !m_PartnerActor->m_pInventoryHandler)
+        return;
+
+    auto& s_List = m_PartnerActor->m_pInventoryHandler->m_aPendingItems;
+
+    // Not an inline array (each entry is 0x28 bytes): its entries lie from m_pBegin to m_pEnd.
+    // Kept entries are moved down byte for byte (the game's entry has a flag in what the SDK's
+    // struct calls padding, see UpdateStandInSlot), and the end is pulled in.
+    if (s_List.fitsInline() || !s_List.m_pBegin || s_List.m_pEnd < s_List.m_pBegin)
+        return;
+
+    using Entry = ZActorInventoryHandler::SPendingItemInfo;
+    Entry* s_Out = s_List.m_pBegin;
+    size_t s_Dropped = 0;
+
+    for (Entry* s_In = s_List.m_pBegin; s_In != s_List.m_pEnd; ++s_In) {
+        const uint32_t s_Ticket = s_In->m_nTicket;
+        const bool s_Ours = m_StandInTickets.count(s_Ticket) != 0;
+        const bool s_Waited = s_Ticket != 0 && (s_Ticket == m_HandSlot.ticket || s_Ticket == m_BackSlot.ticket);
+
+        if (s_Ours && !s_Waited) {
+            m_StandInTickets.erase(s_Ticket);
+            ++s_Dropped;
+            continue;
+        }
+
+        if (s_Out != s_In)
+            std::memmove(static_cast<void*>(s_Out), static_cast<const void*>(s_In), sizeof(Entry));
+
+        ++s_Out;
+    }
+
+    s_List.m_pEnd = s_Out;
+
+    if (s_Dropped)
+        BlackBox::Note("standin", "%zu stale pending item entries dropped", s_Dropped);
+}
+
+void SdkWorld::FinalizeStandInPending() {
+    if (!m_PartnerActor || !m_PartnerActor->m_pInventoryHandler)
+        return;
+
+    auto& s_List = m_PartnerActor->m_pInventoryHandler->m_aPendingItems;
+
+    // Only for an item of ours that came: what else is pending is the game's to attach.
+    if (s_List.size() == 0 || (!m_HandSlot.arrived && !m_BackSlot.arrived))
+        return;
+
+    // One of ours still on its way (both slots asked at once): attached together when it comes,
+    // or once it is given up on. The game's attach reads every entry's item.
+    for (const auto& s_Pending : s_List) {
+        if (m_StandInTickets.count(s_Pending.m_nTicket) && !s_Pending.m_rItem.m_entityRef)
+            return;
+    }
 
     bool s_Attached = false;
     {
@@ -5353,31 +5532,40 @@ void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_I
         s_Attached = FinalizePendingRaw(m_PartnerActor->m_pInventoryHandler);
     }
 
-    if (!s_Attached) {
-        // The game faulted attaching it. What was pending is dropped (never looked at again) and
-        // the stand-in carries nothing for the rest of this mission: better than a crash.
-        auto& s_PendingItems = m_PartnerActor->m_pInventoryHandler->m_aPendingItems;
-        std::memset(static_cast<void*>(&s_PendingItems), 0, sizeof(s_PendingItems));
-        m_StandInItemsOff = true;
+    for (StandInSlot* s_Slot : { &m_HandSlot, &m_BackSlot }) {
+        if (!s_Slot->arrived)
+            continue;
+
+        m_StandInTickets.erase(s_Slot->ticket);
         s_Slot->ticket = 0;
-        s_Slot->item = {};
-        s_Slot->failedAt = m_Now;
-        s_Slot->failedFor = s_Slot->shown;
-        s_Slot->shown.clear();
-        CoopLog::Fmt(coop::LogLevel::Warn, "standin", "the game faulted attaching %s to the stand-in: it carries nothing until the next mission",
-            s_Slot->failedFor.c_str());
-        return;
+        s_Slot->arrived = false;
+
+        if (!s_Attached) {
+            s_Slot->item = {};
+            s_Slot->failedAt = m_Now;
+            s_Slot->failedFor = s_Slot->shown;
+            CoopLog::Fmt(coop::LogLevel::Warn, "standin", "the game faulted attaching %s to the stand-in: it carries nothing until the next mission",
+                s_Slot->shown.c_str());
+            s_Slot->shown.clear();
+            continue;
+        }
+
+        // Never picked up from it, by our 47 or anyone, and never taken for one of the level's items.
+        if (auto* s_Item = s_Slot->item.m_entityRef.QueryInterface<ZHM5Item>())
+            if (s_Item->m_rItemPickupEnabled.m_entityRef)
+                s_Item->m_rItemPickupEnabled.m_entityRef.SetProperty("m_bValue", false);
+
+        if (m_Trace)
+            m_Trace("held item: " + s_Slot->shown + (s_Slot == &m_BackSlot ? " on the stand-in's back" : " in the stand-in's hand"));
     }
 
-    s_Slot->ticket = 0;
-
-    // Never picked up from it, by our 47 or anyone, and never taken for one of the level's items.
-    if (auto* s_Item = p_Item.m_entityRef.QueryInterface<ZHM5Item>())
-        if (s_Item->m_rItemPickupEnabled.m_entityRef)
-            s_Item->m_rItemPickupEnabled.m_entityRef.SetProperty("m_bValue", false);
-
-    if (m_Trace)
-        m_Trace("held item: " + s_Slot->shown + (s_Slot == &m_BackSlot ? " on the stand-in's back" : " in the stand-in's hand"));
+    if (!s_Attached) {
+        // The game faulted attaching. What was pending is dropped (never looked at again) and the
+        // stand-in carries nothing for the rest of this mission: better than a crash.
+        std::memset(static_cast<void*>(&s_List), 0, sizeof(s_List));
+        m_StandInItemsOff = true;
+        m_StandInTickets.clear();
+    }
 }
 
 std::string SdkWorld::StandInItemTest(const std::string& p_Arg) {

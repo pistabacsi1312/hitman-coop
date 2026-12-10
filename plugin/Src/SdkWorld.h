@@ -91,6 +91,8 @@ public:
     size_t m_PeerAlertCount = 0; // NPCs kept alert for the partner (test channel)
     void Notify(const std::string& p_Text) override;
     void KnockOutNpc(uint64_t p_Id) override;
+    void ResendBodies() override { m_ResendBodies = true; }
+    bool IsTarget(uint64_t p_Id) const override;
     void OnPeerChat(const std::string& p_Text, bool p_Quick) override;
     void OnPeerMark(uint64_t p_Id, const coop::Vec3& p_Pos, uint8_t p_Kind) override;
 
@@ -411,6 +413,11 @@ public:
     std::vector<ZEntityRef> m_BodyUnseen; // the scene's, freed with it
     void RememberBodyOutfit(Body& p_Body, ZActor* p_Actor);
     void CollectBodyChanges(std::vector<coop::ItemChange>& p_Out);
+    // Every body told again with the next collection (see ResendBodies).
+    bool m_ResendBodies = false;
+    // How often each NPC was killed here for the partner (see KillNpc): each try a different way.
+    std::unordered_map<uint64_t, int> m_KillTries;
+    void ResendAllBodies(std::vector<coop::ItemChange>& p_Out);
     void ApplyPeerBody(const coop::ItemChange& p_Change);
     void AgreeBody(uint64_t p_Id, ZActor* p_Actor);
     std::string BodyTest(const std::string& p_Arg);
@@ -448,7 +455,14 @@ public:
         std::string failedFor;
         int attach = 0; // EAttachLocation
         bool weapon = false;
+        bool arrived = false; // made and put in its pending entry, waiting for the attach
     };
+    // Every ticket we asked the game for (the stand-in's pending list may hold the game's own too).
+    std::unordered_set<uint32_t> m_StandInTickets;
+    // Drops our pending entries whose ticket no slot waits for any more (given up, or answered late).
+    void PruneStandInPending();
+    // The game's attach of everything pending, once every pending entry has its item.
+    void FinalizeStandInPending();
     StandInSlot m_HandSlot;
     StandInSlot m_BackSlot { .attach = 3 }; // eALBack
     // Where each puppet was last put (see SetNpcTransform), for the pose hook's world pins.

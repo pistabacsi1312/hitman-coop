@@ -1842,6 +1842,19 @@ TEST(Session_NpcsDontChangeHandsAsTheClientCirclesTheHost) {
 
 // A puppet that only reads as dead in the client's game (nothing killed it there): the host's NPC,
 // alive and well, stays alive. With the game's Kill event it is a kill, and the host's dies too.
+// A puppet that only reads as dead for a moment (p_For seconds), a few times over, as the game's
+// glitch did: it stands again each time.
+static void Glitch(Duo& d, FakeWorld& w, uint64_t p_Id, double p_For, int p_Times) {
+    w.noKillEvent.insert(p_Id);
+
+    for (int i = 0; i < p_Times; ++i) {
+        w.npcs[p_Id].flags &= ~NpcFlag_Alive;
+        d.Step(p_For);
+        w.npcs[p_Id].flags |= NpcFlag_Alive;
+        d.Step(1.0);
+    }
+}
+
 TEST(Session_DeathIsToldOnlyByTheGameThatKilledIt) {
     Duo d(52);
     d.HostLoads(c_Miami, 3);
@@ -1853,14 +1866,803 @@ TEST(Session_DeathIsToldOnlyByTheGameThatKilledIt) {
     d.Step(2.0);
     REQUIRE(d.clientWorld.puppets.count(0x1001)); // the host runs it
 
-    d.clientWorld.noKillEvent.insert(0x1001);
-    d.clientWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
-    d.Step(5.0);
+    // (v4: dead for good with no Kill event is told after deathHold; a moment's glitch never is.)
+    Glitch(d, d.clientWorld, 0x1001, 1.0, 4);
+    d.Step(3.0);
     CHECK_MSG(d.hostWorld.npcs[0x1001].Alive(), "the host's NPC was killed for a puppet that only read as dead");
-    CHECK(HasLogLine(d.clientWorld, "1001 reads as dead here, but the partner's game runs it"));
 
     // A real kill by the client's 47 (the game's Kill event): the host's dies too.
     d.clientWorld.npcs[0x1002].flags &= ~NpcFlag_Alive;
     d.Step(3.0);
     CHECK_MSG(!d.hostWorld.npcs[0x1002].Alive(), "the client's kill didn't reach the host");
+}
+
+// The host kills a target; the client's game doesn't take the first kill (a target in a scripted
+// act, say). It's tried again until it takes: players saw the host's kill never reach the client.
+TEST(Session_HostKillIsRetriedUntilItTakes) {
+    Duo d(60);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.clientWorld.killFails[0x1001] = 2;
+    d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(8.0);
+
+    CHECK_MSG(!d.clientWorld.npcs[0x1001].Alive(), "the host's kill never took in the client's game");
+    CHECK(d.clientWorld.killCalls[0x1001] == 3);
+}
+
+// The same the other way: the client's kill, which the host's game didn't take at first.
+TEST(Session_ClientKillIsRetriedOnTheHost) {
+    Duo d(61);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.hostWorld.killFails[0x1002] = 1;
+    d.clientWorld.npcs[0x1002].flags &= ~NpcFlag_Alive;
+    d.Step(8.0);
+
+    CHECK_MSG(!d.hostWorld.npcs[0x1002].Alive(), "the client's kill never took in the host's game");
+}
+
+// A kill that never takes doesn't get tried for ever (once every few seconds at most, then given up).
+TEST(Session_KillRetriesStop) {
+    Duo d(62);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.clientWorld.killFails[0x1001] = 100000;
+    d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(20.0);
+    CHECK_MSG(d.clientWorld.killCalls[0x1001] >= 3 && d.clientWorld.killCalls[0x1001] <= 16, "%d tries in 20 s", d.clientWorld.killCalls[0x1001]); // a round or two
+
+    // The sync check starts a few more rounds (checkKillRounds), then nothing more.
+    d.Step(400.0);
+    const int s_Calls = d.clientWorld.killCalls[0x1001];
+    CHECK_MSG(s_Calls <= 8 * 7, "%d kill tries for one NPC", s_Calls); // killRetryMax a round, checkKillRounds + 1 rounds
+    d.Step(300.0);
+    CHECK_MSG(d.clientWorld.killCalls[0x1001] == s_Calls, "kill tries never stop");
+}
+
+// The client's game crashes mid-mission and it joins again: its mission starts over, every NPC
+// alive and standing. The host's dead and knocked-out NPCs must be so there too, and the host's
+// bodies told again (where they lie), however long ago they went down.
+TEST(Session_RejoinedClientGetsTheHostsDeathsAndBodies) {
+    Duo d(63);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;   // killed by the host
+    d.hostWorld.npcs[0x1002].flags |= NpcFlag_Pacified; // knocked out by the host
+    d.clientWorld.npcs[0x1003].flags &= ~NpcFlag_Alive; // killed by the client
+    d.Step(5.0);
+    REQUIRE(!d.clientWorld.npcs[0x1001].Alive() && !d.hostWorld.npcs[0x1003].Alive());
+    REQUIRE(d.clientWorld.npcs[0x1002].flags & NpcFlag_Pacified);
+
+    // Long ago now: the game's Kill events are too old to count.
+    for (uint64_t s_Id = 0x1000; s_Id < 0x1006; ++s_Id)
+        d.hostWorld.noKillEvent.insert(s_Id);
+
+    d.Step(20.0);
+    const int s_ResendsBefore = d.hostWorld.bodyResends;
+
+    // The client's game is gone (a crash); the host notices.
+    d.net->config.cut = true;
+    d.Step(12.0);
+    d.net->config.cut = false;
+
+    FakeWorld s_World("again");
+    Session s_Again(s_World, Duo::WithName({}, "Client"));
+    s_World.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    s_Again.Join(d.net->Open({ 0x0A000002, 50001 }), c_HostEp, d.t);
+    bool s_Loaded = false;
+
+    for (int i = 0; i < 60 * 15; ++i) {
+        d.Step(d.dt);
+
+        SceneDesc s_Scene;
+        if (!s_Loaded && s_Again.GetHostScene(s_Scene)) {
+            s_World.LoadScene(s_Scene, 6, 0.f); // the mission from its start
+            s_Again.OnLocalSceneLoaded();
+            s_Loaded = true;
+        }
+
+        s_World.StepNpcs(static_cast<float>(d.dt));
+        s_Again.Tick(d.t, static_cast<float>(d.dt));
+    }
+
+    REQUIRE(s_Again.Synced());
+    CHECK_MSG(!s_World.npcs[0x1001].Alive(), "the host's old kill isn't dead in the rejoined game");
+    CHECK_MSG(!s_World.npcs[0x1003].Alive(), "the client's old kill isn't dead in the rejoined game");
+    CHECK_MSG(s_World.npcs[0x1002].flags & NpcFlag_Pacified, "the host's knock-out isn't down in the rejoined game");
+    CHECK_MSG(s_World.npcs[0x1000].Alive() && s_World.npcs[0x1004].Alive(), "an NPC alive for the host died in the rejoined game");
+    CHECK_MSG(d.hostWorld.bodyResends > s_ResendsBefore, "the host didn't tell its bodies again");
+}
+
+// The client's game froze longer than the timeout (a long load, a hitch): the host let it go.
+// When it comes back it still talks on its old connection. Seen in a player's log: the host took
+// that for a newcomer who never said hello and dropped it every 5 s for minutes ("A connection
+// attempt did not complete"), while the client, hearing back, never noticed and never rejoined.
+TEST(Session_ClientBackFromAFreezeGetsBackIn) {
+    Duo d(64);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    // The client's game freezes for 14 s: only the host runs.
+    for (double s_End = d.t + 14.0; d.t < s_End;) {
+        d.t += d.dt;
+        d.net->SetTime(d.t);
+        d.host.Tick(d.t, static_cast<float>(d.dt));
+    }
+
+    REQUIRE(HasNote(d.hostWorld, "timed out"));
+    const size_t s_NotesBefore = d.hostWorld.notes.size();
+
+    // Back. The client may notice it was let go (and reconnect, as the plugin does after a lost
+    // connection), or be taken back: either way it must not hang half-connected.
+    bool s_Rejoined = false;
+
+    for (double s_End = d.t + 40.0; d.t < s_End;) {
+        d.Step(d.dt);
+
+        if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection && !s_Rejoined) {
+            s_Rejoined = true;
+            d.client.Join(d.net->Open({ 0x0A000002, 50002 }), c_HostEp, d.t);
+            d.client.OnLocalSceneLoaded();
+        }
+    }
+
+    size_t s_Attempts = 0;
+    for (size_t i = s_NotesBefore; i < d.hostWorld.notes.size(); ++i)
+        s_Attempts += d.hostWorld.notes[i].find("did not complete") != std::string::npos ? 1 : 0;
+
+    CHECK_MSG(s_Attempts <= 1, "the host kept dropping the returning client as a failed connection attempt");
+    CHECK_MSG(d.host.Synced() && d.client.Synced(), "the client never got back into the mission");
+}
+
+// The client's game drops out of sync for a moment (its own, the host stays synced): it forgets
+// who runs which NPC, while the host keeps its list and never sends it again. Afterwards each game
+// thought the other ran some NPCs (or both thought they did): nobody sent them, both games' AI
+// ran them, and they stayed apart for the rest of the mission (a player's log, after a reconnect).
+TEST(Session_NpcOwnersAgreeAgainAfterTheClientBlinks) {
+    Duo d(65);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = FakeWorld::Center(0x1004);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(15.0);
+    REQUIRE(d.hostWorld.puppets.count(0x1004));
+
+    // Out of its mission for a moment (the host notices nothing).
+    d.clientWorld.inScene = false;
+    d.Step(0.5);
+    d.clientWorld.inScene = true;
+    d.Step(20.0);
+
+    CHECK_MSG(d.hostWorld.puppets.count(0x1004), "the host and the client no longer agree who runs the NPC by the client");
+    CHECK_MSG(d.clientWorld.puppets.count(0x1001), "the client no longer puppets an NPC the host runs");
+}
+
+// The host kills a target the client's game runs (the client stands by it, the host far off: a
+// sniper shot, say). The host's game saw the kill (its Kill event): the client's target dies too,
+// even when the client's game takes a few tries.
+TEST(Session_HostKillsATargetTheClientRuns) {
+    Duo d(66);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = FakeWorld::Center(0x1004);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(15.0);
+    REQUIRE(d.hostWorld.puppets.count(0x1004)); // the client's game runs it
+
+    d.clientWorld.killFails[0x1004] = 2;
+    d.hostWorld.npcs[0x1004].flags &= ~NpcFlag_Alive;
+    d.Step(10.0);
+
+    CHECK_MSG(!d.clientWorld.npcs[0x1004].Alive(), "the host's kill of a target the client's game runs never reached the client");
+    CHECK_MSG(!d.hostWorld.npcs[0x1004].Alive(), "the target came back to life in the host's game");
+}
+
+// The fixes above on a poor link (5% loss, 40-180 ms, some duplicates), over several seeds.
+TEST(Session_SyncFixesHoldOnABadLink) {
+    int s_KillFails = 0, s_OwnerFails = 0, s_FreezeFails = 0;
+
+    for (uint32_t s_Seed = 100; s_Seed < 106; ++s_Seed) {
+        {
+            Duo d(s_Seed);
+            d.net->config = { 0.04, 0.18, 0.05, 0.02, false };
+            d.HostLoads(c_Miami, 6);
+            d.ClientLoads(c_Miami, 6, 0.f);
+            d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+            d.clientWorld.player.pos = FakeWorld::Center(0x1004);
+            d.Start();
+
+            if (d.StepUntilSynced(5.0)) {
+                d.Step(15.0);
+                d.clientWorld.killFails[0x1001] = 2;
+                d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+                d.clientWorld.inScene = false; // and a blink meanwhile
+                d.Step(0.4);
+                d.clientWorld.inScene = true;
+                d.Step(20.0);
+                s_KillFails += d.clientWorld.npcs[0x1001].Alive() ? 1 : 0;
+                s_OwnerFails += d.hostWorld.puppets.count(0x1004) && d.clientWorld.puppets.count(0x1002) ? 0 : 1;
+            }
+            else
+                ++s_KillFails;
+        }
+        {
+            Duo d(s_Seed + 50);
+            d.net->config = { 0.04, 0.18, 0.05, 0.02, false };
+            d.HostLoads(c_Miami, 3);
+            d.ClientLoads(c_Miami, 3, 0.f);
+            d.Start();
+
+            if (!d.StepUntilSynced(5.0)) {
+                ++s_FreezeFails;
+                continue;
+            }
+
+            d.Step(2.0);
+
+            for (double s_End = d.t + 14.0; d.t < s_End;) {
+                d.t += d.dt;
+                d.net->SetTime(d.t);
+                d.host.Tick(d.t, static_cast<float>(d.dt));
+            }
+
+            bool s_Rejoined = false;
+
+            for (double s_End = d.t + 45.0; d.t < s_End;) {
+                d.Step(d.dt);
+
+                if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection && !s_Rejoined) {
+                    s_Rejoined = true;
+                    d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(51000 + s_Seed) }), c_HostEp, d.t);
+                    d.client.OnLocalSceneLoaded();
+                }
+            }
+
+            s_FreezeFails += d.host.Synced() && d.client.Synced() ? 0 : 1;
+        }
+    }
+
+    CHECK_MSG(s_KillFails == 0, "kills didn't reach the client on a bad link: %d of 6", s_KillFails);
+    CHECK_MSG(s_OwnerFails == 0, "NPC owners didn't agree on a bad link: %d of 6", s_OwnerFails);
+    CHECK_MSG(s_FreezeFails == 0, "a client back from a freeze didn't get back in on a bad link: %d of 6", s_FreezeFails);
+}
+
+// ---- Main targets (v2) ----
+
+// The host kills a target the client's game runs, in a way its game raises no Kill event for that
+// the mod could match (an accident, say). An ordinary NPC is then left to the game that runs it
+// (one reading as dead for a moment is a glitch); a target dead here for good is told anyway:
+// a target alive in one game and dead in the other is a mission only one player can finish.
+TEST(Session_TargetDeathWithoutKillEventStillReachesThePartner) {
+    Duo d(70);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = FakeWorld::Center(0x1004);
+    d.hostWorld.targets = d.clientWorld.targets = { 0x1004 };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(15.0);
+    REQUIRE(d.hostWorld.puppets.count(0x1004)); // the client's game runs the target
+
+    d.hostWorld.noKillEvent.insert(0x1004);
+    d.hostWorld.npcs[0x1004].flags &= ~NpcFlag_Alive;
+    d.Step(12.0);
+
+    CHECK_MSG(!d.clientWorld.npcs[0x1004].Alive(), "the host's target kill without a Kill event never reached the client");
+}
+
+// The same the other way: the client kills a target the host's game runs.
+TEST(Session_ClientTargetDeathWithoutKillEventReachesTheHost) {
+    Duo d(71);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.hostWorld.targets = d.clientWorld.targets = { 0x1001 };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3.0);
+
+    d.clientWorld.noKillEvent.insert(0x1001);
+    d.clientWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(12.0);
+
+    CHECK_MSG(!d.hostWorld.npcs[0x1001].Alive(), "the client's target kill without a Kill event never reached the host");
+}
+
+// A target in a long scripted scene (a speech, a cutscene) doesn't take a kill for a while: it is
+// tried for much longer than an ordinary NPC (a minute, not 10 s).
+TEST(Session_TargetKillIsTriedForLonger) {
+    Duo d(72);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.targets = d.clientWorld.targets = { 0x1001 };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.clientWorld.killFails[0x1001] = 12; // 24 s of refusals
+    d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(40.0);
+
+    CHECK_MSG(!d.clientWorld.npcs[0x1001].Alive(), "a target in a long scene was given up on");
+}
+
+// A target still alive in the client's game long after every try (the scene went on for minutes):
+// the host's sync check sees it dead there and alive here and tells it again, and it is tried
+// again from the start.
+TEST(Session_TargetAliveInOneGameIsCaughtByTheSyncCheck) {
+    Duo d(73);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.targets = d.clientWorld.targets = { 0x1001 };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.clientWorld.killFails[0x1001] = 100000;
+    d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(90.0);
+    REQUIRE(d.clientWorld.npcs[0x1001].Alive()); // every try refused
+
+    d.clientWorld.killFails[0x1001] = 0; // the scene is over
+    d.Step(30.0);
+
+    CHECK_MSG(!d.clientWorld.npcs[0x1001].Alive(), "the target stayed alive in the client's game after its scene ended");
+}
+
+// An NPC reading as dead for a moment in the game that doesn't run it is still not told; one dead
+// there for good is (v4: within deathHold, about 2 s, targets or not).
+TEST(Session_NonTargetGlitchIsStillNotTold) {
+    Duo d(74);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.hostWorld.targets = d.clientWorld.targets = { 0x1002 };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    Glitch(d, d.clientWorld, 0x1001, 1.0, 5);
+    d.Step(3.0);
+    CHECK_MSG(d.hostWorld.npcs[0x1001].Alive(), "an ordinary NPC's glitch killed the host's copy");
+
+    // Dead for good there, no Kill event: dead here too, soon.
+    d.clientWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(2.5);
+    CHECK_MSG(!d.hostWorld.npcs[0x1001].Alive(), "an NPC dead for good in the client's game stayed alive in the host's");
+}
+
+// A target in a long scripted scene (a speech, a cutscene) doesn't take the partner's kill for
+// longer than the retries last. The sync check (every 10 s) sees it dead in the game that runs it
+// and alive here, and tries again: the target dies once the scene lets it.
+TEST(Session_TargetInALongSceneDiesInTheEnd) {
+    Duo d(67);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.clientWorld.killFails[0x1001] = 9; // more than one round of retries
+    d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(90.0);
+
+    CHECK_MSG(!d.clientWorld.npcs[0x1001].Alive(), "the target never died in the client's game after a long scene");
+    CHECK_MSG(d.clientWorld.npcs[0x1000].Alive() && d.clientWorld.npcs[0x1002].Alive(), "an NPC alive in both games died");
+}
+
+// The same for a knock-out the client's game didn't take at first.
+TEST(Session_KnockOutThatDidntTakeIsAppliedAgain) {
+    Duo d(68);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.clientWorld.knockFails[0x1001] = 1;
+    d.hostWorld.npcs[0x1001].flags |= NpcFlag_Pacified;
+    d.Step(40.0);
+
+    CHECK_MSG(d.clientWorld.npcs[0x1001].flags & NpcFlag_Pacified, "the host's knock-out never took in the client's game");
+}
+
+// A puppet that only reads as dead in the game that doesn't run it is never killed in the game
+// that does, by the check either (the "targets dying at random" fix of 0.15.0 holds).
+TEST(Session_CheckNeverKillsForAGameThatDoesntRunTheNpc) {
+    Duo d(69);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+    REQUIRE(d.clientWorld.puppets.count(0x1001));
+
+    // Glitches through several sync checks (every 10 s).
+    Glitch(d, d.clientWorld, 0x1001, 1.0, 20);
+
+    CHECK_MSG(d.hostWorld.npcs[0x1001].Alive(), "the host's NPC was killed for the client's puppet that only read as dead");
+}
+
+// A knock-out that never takes here is tried a few times by the check, then left alone.
+TEST(Session_KnockOutRetriesStop) {
+    Duo d(75);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    d.clientWorld.knockFails[0x1001] = 100000;
+    d.hostWorld.npcs[0x1001].flags |= NpcFlag_Pacified;
+    d.Step(400.0);
+    const int s_Calls = d.clientWorld.knockOuts[0x1001];
+    CHECK_MSG(s_Calls >= 2 && s_Calls <= 8 + 7, "%d knock-out tries", s_Calls); // killRetryMax fast tries, then the check's rounds
+    d.Step(300.0);
+    CHECK_MSG(d.clientWorld.knockOuts[0x1001] == s_Calls, "knock-out tries never stop");
+}
+
+// Stability soak: 8 simulated sessions of 6 minutes on a poor link, each with kills and knock-outs
+// by both players (targets among them, some refused a while by the game), the client's game
+// dropping out of sync now and then and freezing once. At the end both games agree on every
+// NPC's life and both are together in the mission.
+TEST(Session_SoakBothGamesAgreeInTheEnd) {
+    int s_Bad = 0;
+    std::string s_First;
+
+    // SOAK_SESSIONS=<n> in the environment runs n sessions (8 by default, to keep the suite quick).
+    const uint32_t s_Sessions = std::getenv("SOAK_SESSIONS") ? static_cast<uint32_t>(std::atoi(std::getenv("SOAK_SESSIONS"))) : 8;
+
+    const uint32_t s_From = std::getenv("SOAK_FROM") ? static_cast<uint32_t>(std::atoi(std::getenv("SOAK_FROM"))) : 200;
+
+    for (uint32_t s_Seed = s_From; s_Seed < s_From + s_Sessions; ++s_Seed) {
+        std::mt19937 s_Rng(s_Seed);
+        Duo d(s_Seed);
+        d.net->config = { 0.03, 0.15, 0.03, 0.01, false };
+        d.HostLoads(c_Miami, 12);
+        d.ClientLoads(c_Miami, 12, 0.f);
+        d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+        d.clientWorld.player.pos = FakeWorld::Center(0x1008);
+        d.hostWorld.targets = d.clientWorld.targets = { 0x1003, 0x1009 };
+        d.Start();
+
+        if (!d.StepUntilSynced(5.0)) {
+            ++s_Bad;
+            continue;
+        }
+
+        d.Step(10.0);
+        bool s_Frozen = false;
+        bool s_HostFrozen = false;
+        bool s_Rejoined = false;
+
+        for (int s_Round = 0; s_Round < 36; ++s_Round) {
+            const int s_Roll = static_cast<int>(s_Rng() % 10);
+            const uint64_t s_Id = 0x1000 + s_Rng() % 12;
+            FakeWorld& s_Killer = (s_Rng() % 2) ? d.hostWorld : d.clientWorld;
+            FakeWorld& s_Other = &s_Killer == &d.hostWorld ? d.clientWorld : d.hostWorld;
+
+            if (s_Roll < 3 && s_Killer.npcs[s_Id].Alive() && !(s_Killer.npcs[s_Id].flags & NpcFlag_Pacified)) {
+                if (s_Rng() % 3 == 0)
+                    s_Other.killFails[s_Id] = static_cast<int>(s_Rng() % 8); // a scene holds it a while
+                s_Killer.npcs[s_Id].flags &= ~NpcFlag_Alive;
+
+                if (std::getenv("SOAK_TRACE"))
+                    std::fprintf(stderr, "KILL t=%.1f by %s id %llx (synced %d/%d, client %s)\n", d.t, s_Killer.name.c_str(),
+                        static_cast<unsigned long long>(s_Id), d.host.Synced(), d.client.Synced(), SessionStateName(d.client.Status().state));
+            }
+            else if (s_Roll < 5 && s_Killer.npcs[s_Id].Alive())
+                s_Killer.npcs[s_Id].flags |= NpcFlag_Pacified;
+            else if (s_Roll == 5) {
+                d.clientWorld.inScene = false; // the client's game drops out of sync a moment
+                d.Step(0.3);
+                d.clientWorld.inScene = true;
+            }
+            else if (s_Roll == 7 && !s_HostFrozen) {
+                s_HostFrozen = true; // the host's game freezes for 13 s
+                for (double s_End = d.t + 13.0; d.t < s_End;) {
+                    d.t += d.dt;
+                    d.net->SetTime(d.t);
+                    d.client.Tick(d.t, static_cast<float>(d.dt));
+
+                    if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection)
+                        d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(55000 + s_Seed % 1000) }), c_HostEp, d.t);
+                }
+            }
+            else if (s_Roll == 6 && !s_Frozen) {
+                s_Frozen = true; // the client's game freezes for 13 s
+                for (double s_End = d.t + 13.0; d.t < s_End;) {
+                    d.t += d.dt;
+                    d.net->SetTime(d.t);
+                    d.host.Tick(d.t, static_cast<float>(d.dt));
+                }
+            }
+
+            for (double s_End = d.t + 10.0; d.t < s_End;) {
+                d.Step(d.dt);
+
+                if (std::getenv("SOAK_TRACE") && static_cast<int>(d.t * 60) % 60 == 0)
+                    std::fprintf(stderr, "t=%.0f host %s client %s %d/%d | %s\n", d.t, SessionStateName(d.host.Status().state),
+                        SessionStateName(d.client.Status().state), d.host.Synced(), d.client.Synced(), d.client.Status().message.c_str());
+
+                if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection) {
+                    s_Rejoined = true;
+                    // As the plugin's auto-reconnect does: Join again, the mission still loaded.
+                    d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(52000 + s_Seed * 4 + (s_Rejoined ? 1 : 0)) }), c_HostEp, d.t);
+                }
+            }
+        }
+
+        // Time to settle (retries, sync checks), the client reconnecting as the plugin does if
+        // its link went in the last round.
+        for (double s_End = d.t + 90.0; d.t < s_End;) {
+            d.Step(d.dt);
+
+            if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection)
+                d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(53000 + s_Seed % 1000) }), c_HostEp, d.t);
+        }
+
+        std::string s_Why;
+        if (!d.host.Synced() || !d.client.Synced())
+            s_Why = "not together at the end";
+
+        for (const auto& [s_Id, s_Npc] : d.hostWorld.npcs) {
+            const NpcState& s_Theirs = d.clientWorld.npcs[s_Id];
+            const bool s_HostDown = !s_Npc.Alive() || (s_Npc.flags & NpcFlag_Pacified);
+            const bool s_ClientDown = !s_Theirs.Alive() || (s_Theirs.flags & NpcFlag_Pacified);
+
+            if (s_Npc.Alive() != s_Theirs.Alive() || s_HostDown != s_ClientDown) {
+                char s_Text[160];
+                std::snprintf(s_Text, sizeof(s_Text), "%s%llx host %s, client %s", s_Why.empty() ? "" : "; ", static_cast<unsigned long long>(s_Id),
+                    !s_Npc.Alive() ? "dead" : s_HostDown ? "knocked out" : "up", !s_Theirs.Alive() ? "dead" : s_ClientDown ? "knocked out" : "up");
+                s_Why += s_Text;
+            }
+        }
+
+        if (!s_Why.empty() && std::getenv("SOAK_DUMP")) {
+            std::fprintf(stderr, "=== seed %u: %s\n", s_Seed, s_Why.c_str());
+            for (const auto& l : d.hostWorld.logLines) std::fprintf(stderr, "H %s\n", l.c_str());
+            for (const auto& l : d.clientWorld.logLines) std::fprintf(stderr, "C %s\n", l.c_str());
+        }
+
+        if (!s_Why.empty()) {
+            ++s_Bad;
+            if (s_First.empty())
+                s_First = "seed " + std::to_string(s_Seed) + ": " + s_Why;
+        }
+    }
+
+    CHECK_MSG(s_Bad == 0, "%d of %u soak sessions ended out of sync (%s)", s_Bad, s_Sessions, s_First.c_str());
+}
+
+// How long a main target's death takes to reach the other game, by the way it died: who killed it,
+// which game runs it, whether the killer's game raised a Kill event the mod could match, and
+// whether the other game refused the first try (a scripted act). On a good link and a poor one,
+// 6 seeds each; the slowest is checked. A player asked for "dead on my friend's end in 2 s or so".
+namespace {
+    struct KillCase {
+        const char* name;
+        bool hostKills;      // else the client kills
+        bool clientRunsIt;   // the target stands by the client's 47 (the client's game runs it)
+        bool noKillEvent;    // the killer's game raised no Kill event the mod matched
+        int refusals;        // the other game refuses this many tries
+        double limit;        // seconds, worst seen
+    };
+
+    double KillLatency(const KillCase& p_Case, uint32_t p_Seed, bool p_BadLink) {
+        Duo d(p_Seed);
+        d.net->config = p_BadLink ? decltype(d.net->config) { 0.03, 0.15, 0.03, 0.01, false } : decltype(d.net->config) { 0.02, 0.03, 0.0, 0.0, false };
+        d.HostLoads(c_Miami, 6);
+        d.ClientLoads(c_Miami, 6, 0.f);
+        d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+        d.clientWorld.player.pos = p_Case.clientRunsIt ? FakeWorld::Center(0x1004) : d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+        const uint64_t s_Target = p_Case.clientRunsIt ? 0x1004 : 0x1001;
+        d.hostWorld.targets = d.clientWorld.targets = { s_Target };
+        d.Start();
+
+        if (!d.StepUntilSynced(5.0))
+            return 99.0;
+
+        d.Step(15.0);
+        FakeWorld& s_Killer = p_Case.hostKills ? d.hostWorld : d.clientWorld;
+        FakeWorld& s_Other = p_Case.hostKills ? d.clientWorld : d.hostWorld;
+
+        if (p_Case.noKillEvent)
+            s_Killer.noKillEvent.insert(s_Target);
+
+        s_Other.killFails[s_Target] = p_Case.refusals;
+        s_Killer.npcs[s_Target].flags &= ~NpcFlag_Alive;
+        const double s_At = d.t;
+
+        while (s_Other.npcs[s_Target].Alive() && d.t - s_At < 60.0)
+            d.Step(d.dt);
+
+        return d.t - s_At;
+    }
+}
+
+TEST(Session_TargetDeathReachesThePartnerQuickly) {
+    const KillCase s_Cases[] = {
+        { "host kills the target the host runs", true, false, false, 0, 1.0 },
+        { "host kills the target the client runs", true, true, false, 0, 1.0 },
+        { "client kills the target the host runs", false, false, false, 0, 1.0 },
+        { "client kills the target the client runs", false, true, false, 0, 1.0 },
+        { "host kills the target the client runs, no Kill event", true, true, true, 0, 2.5 },
+        { "client kills the target the host runs, no Kill event", false, false, true, 0, 2.5 },
+        { "host's kill refused once by the client's game", true, false, false, 1, 1.5 },
+        { "host's kill refused 3 times by the client's game", true, false, false, 3, 4.0 },
+    };
+
+    for (const auto& s_Case : s_Cases) {
+        for (const bool s_Bad : { false, true }) {
+            double s_Worst = 0.0, s_Sum = 0.0;
+
+            for (uint32_t s_Seed = 300; s_Seed < 306; ++s_Seed) {
+                const double s_L = KillLatency(s_Case, s_Seed, s_Bad);
+                s_Worst = std::max(s_Worst, s_L);
+                s_Sum += s_L;
+            }
+
+            if (std::getenv("LATENCY_PRINT"))
+                std::fprintf(stderr, "%-58s %s link: avg %.2f s, worst %.2f s\n", s_Case.name, s_Bad ? "bad " : "good", s_Sum / 6, s_Worst);
+
+            CHECK_MSG(s_Worst <= s_Case.limit, "%s (%s link): %.2f s, limit %.1f s", s_Case.name, s_Bad ? "bad" : "good", s_Worst, s_Case.limit);
+        }
+    }
+}
+
+// A partner's knock-out the game here refused at first (a scripted act) is tried again soon, not
+// only by the sync check (every 10 s).
+TEST(Session_KnockOutReachesThePartnerQuickly) {
+    for (const bool s_Bad : { false, true }) {
+        Duo d(76);
+        d.net->config = s_Bad ? decltype(d.net->config) { 0.03, 0.15, 0.03, 0.01, false } : decltype(d.net->config) { 0.02, 0.03, 0.0, 0.0, false };
+        d.HostLoads(c_Miami, 3);
+        d.ClientLoads(c_Miami, 3, 0.f);
+        d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+        d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+        d.Start();
+        REQUIRE(d.StepUntilSynced(5.0));
+        d.Step(5.0);
+
+        d.clientWorld.knockFails[0x1001] = 2;
+        d.hostWorld.npcs[0x1001].flags |= NpcFlag_Pacified;
+        const double s_At = d.t;
+
+        while (!(d.clientWorld.npcs[0x1001].flags & NpcFlag_Pacified) && d.t - s_At < 30.0)
+            d.Step(d.dt);
+
+        CHECK_MSG(d.t - s_At <= 1.5, "knock-out refused twice took %.2f s to reach the client (%s link)", d.t - s_At, s_Bad ? "bad" : "good");
+    }
+}
+
+// Back from a freeze (13 s, long enough for the host to let it go): how long until the two games
+// are together again. The host tells the stale connection to reconnect now (v4); before, the
+// client waited out its 10 s timeout first. The plugin's auto-reconnect waits 1 s before joining.
+TEST(Session_BackFromAFreezeQuickly) {
+    for (const bool s_Bad : { false, true }) {
+        double s_Worst = 0.0;
+
+        for (uint32_t s_Seed = 400; s_Seed < 404; ++s_Seed) {
+            Duo d(s_Seed);
+            d.net->config = s_Bad ? decltype(d.net->config) { 0.03, 0.15, 0.03, 0.01, false } : decltype(d.net->config) { 0.02, 0.03, 0.0, 0.0, false };
+            d.HostLoads(c_Miami, 3);
+            d.ClientLoads(c_Miami, 3, 0.f);
+            d.Start();
+            REQUIRE(d.StepUntilSynced(5.0));
+            d.Step(5.0);
+
+            for (double s_End = d.t + 13.0; d.t < s_End;) {
+                d.t += d.dt;
+                d.net->SetTime(d.t);
+                d.host.Tick(d.t, static_cast<float>(d.dt));
+            }
+
+            const double s_Back = d.t;
+            double s_JoinAt = -1.0;
+            bool s_SawUnsynced = false;
+
+            while (d.t - s_Back < 40.0) {
+                d.Step(d.dt);
+                s_SawUnsynced = s_SawUnsynced || !d.client.Synced();
+
+                if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection && s_JoinAt < 0.0)
+                    s_JoinAt = d.t + 1.0;
+
+                if (s_JoinAt > 0.0 && d.t >= s_JoinAt) {
+                    s_JoinAt = -1.0;
+                    d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(54000 + s_Seed) }), c_HostEp, d.t);
+                }
+
+                if (s_SawUnsynced && d.host.Synced() && d.client.Synced())
+                    break;
+            }
+
+            s_Worst = std::max(s_Worst, d.t - s_Back);
+        }
+
+        if (std::getenv("LATENCY_PRINT"))
+            std::fprintf(stderr, "back from a freeze, %s link: worst %.2f s\n", s_Bad ? "bad " : "good", s_Worst);
+
+        CHECK_MSG(s_Worst <= 4.0, "back together %.1f s after a freeze (%s link)", s_Worst, s_Bad ? "bad" : "good");
+    }
+}
+
+// The host's game freezes for 13 s (a hitch, a long alt-tab): the client times out and reconnects
+// from a new address while the host is still frozen. Back, the host first read the old
+// connection's queued packets (it looked alive) and turned the new one away as a third player, and
+// co-op ended. Now the host lets its partner back in (v5).
+TEST(Session_BackFromAHostFreeze) {
+    for (const bool s_Bad : { false, true }) {
+        Duo d(77);
+        d.net->config = s_Bad ? decltype(d.net->config) { 0.03, 0.15, 0.03, 0.01, false } : decltype(d.net->config) { 0.02, 0.03, 0.0, 0.0, false };
+        d.HostLoads(c_Miami, 3);
+        d.ClientLoads(c_Miami, 3, 0.f);
+        d.Start();
+        REQUIRE(d.StepUntilSynced(5.0));
+        d.Step(5.0);
+        uint16_t s_Port = 56000;
+
+        for (double s_End = d.t + 13.0; d.t < s_End;) {
+            d.t += d.dt;
+            d.net->SetTime(d.t);
+            d.client.Tick(d.t, static_cast<float>(d.dt));
+
+            if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection)
+                d.client.Join(d.net->Open({ 0x0A000002, s_Port++ }), c_HostEp, d.t);
+        }
+
+        const double s_Back = d.t;
+
+        while (!(d.host.Synced() && d.client.Synced()) && d.t - s_Back < 30.0) {
+            d.Step(d.dt);
+
+            if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection)
+                d.client.Join(d.net->Open({ 0x0A000002, s_Port++ }), c_HostEp, d.t);
+        }
+
+        CHECK_MSG(d.host.Synced() && d.client.Synced(), "not together again after the host's freeze (%s link)", s_Bad ? "bad" : "good");
+        CHECK_MSG(d.t - s_Back <= 5.0, "together again %.1f s after the host's freeze (%s link)", d.t - s_Back, s_Bad ? "bad" : "good");
+    }
 }

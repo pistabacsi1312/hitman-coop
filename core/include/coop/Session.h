@@ -95,6 +95,13 @@ public:
 
     // An NPC knocked out in the partner's game (by any means): knock ours out too.
     virtual void KnockOutNpc(uint64_t /*p_Id*/) {}
+    // Every body here, where it lies and whether it is put away, to be told to the partner again
+    // with the next item changes: a partner who (re)joined mid-mission started the mission over,
+    // and its copies of our dead and knocked-out NPCs fell wherever they stood there.
+    virtual void ResendBodies() {}
+    // One of the mission's targets (a contract target): its death must reach both games, whoever's
+    // game runs it, or the mission can't be finished in one of them.
+    virtual bool IsTarget(uint64_t /*p_Id*/) const { return false; }
     // The partner's chat line or quick message, and an NPC (id) or place (id 0) they marked
     // (p_Kind: MarkKind_*, MarkKind_Remove when they took it back).
     virtual void OnPeerChat(const std::string& /*p_Text*/, bool /*p_Quick*/) {}
@@ -112,6 +119,10 @@ struct SessionConfig {
     double alertInterval = 0.2;
     double npcInterval = 1.0 / 15.0;
     double ownerCheckInterval = 0.5;
+    // Host: the whole list of who runs which NPC, sent again this often (only changes were sent:
+    // one the client missed, or forgot when its game dropped out of sync for a moment, left both
+    // games running that NPC, or neither placing it, for the rest of the mission).
+    double ownerRefreshInterval = 5.0;
     // Metres nearer the other player before an NPC changes hands, and the least time it then stays:
     // every change wakes an AI whose orders are as old as the hand-over (4 m and no wait had NPCs
     // between the players flip back and forth, sliding and walking through walls on resuming).
@@ -142,6 +153,26 @@ struct SessionConfig {
     double deathConfirm = 0.25;
     double deathConfirmDown = 1.0;
     double killEvidenceWait = 3.0;
+    // A partner's kill applied here that didn't take (the NPC still alive: a target in a scripted
+    // act or a setpiece, an NPC not yet found by its id) is tried again this often, this many times
+    // in all. Tried once only, the host's target kill never reached the client's game.
+    double killRetryInterval = 2.0;
+    double killRetryFirst = 0.25; // the first retry this soon, each next one twice as late (up to killRetryInterval)
+    int killRetryMax = 8;
+    // After the partner (re)joins a mission under way: when our bodies are told again (seconds
+    // after sync starts; twice, the second for kills that took a retry or two there).
+    // Main targets (contract targets): a target alive in one game and dead in the other is a
+    // mission only one player can finish, so a partner's target kill is tried for
+    // targetKillRetryMax tries (a minute), not killRetryMax: a speech or a cutscene can hold it.
+    // Any NPC (targets too) dead this long in a game that doesn't run it, with no Kill event matched,
+    // is told all the same (see MayTellDeath).
+    double deathHold = 1.5;
+    int targetKillRetryMax = 30;
+    // The sync check (every 10 s): an NPC down in the game that runs it, two checks running, and
+    // still up here, is put down here again, with a fresh round of tries (at most this many rounds).
+    int checkKillRounds = 6;
+    double bodyResendFirst = 4.0;
+    double bodyResendSecond = 12.0;
     double unfollowTime = 20.0;
     double unfollowTimeMax = 160.0;
     // An NPC at this alert level or above stays with the game that runs it (2: agitated, so
@@ -296,6 +327,27 @@ private:
     void HandleMessage(const Message& p_Msg, double p_Now);
     void HandleHello(const MsgHello& p_Hello, double p_Now);
     void RejectStranger(const Endpoint& p_From, const std::string& p_Reason);
+
+    // Host: a partner we let go (timed out: their game froze, a long load) who carries on on the
+    // old connection instead of saying hello again. Answered, their old connection took our
+    // packets for signs of life and never timed out, and we dropped them as a failed attempt
+    // every 5 s for minutes (a player's log). So we stay silent to them while they do (each such
+    // packet extends it a little): their game times out, reconnects, and its Hello is let in.
+    void MuteStalePeer(double p_Now);
+    static bool CarriesHello(const Endpoint& p_From, const uint8_t* p_Data, size_t p_Size, double p_Now);
+    static bool ReadHello(const Endpoint& p_From, const uint8_t* p_Data, size_t p_Size, double p_Now, MsgHello& p_Out);
+    void SendReconnectKick(const Endpoint& p_To, double p_Now);
+    uint16_t NewSeqBase(double p_Now);
+    uint64_t m_ConnCount = 0;
+    double m_LastKickAt = -100.0;
+    // The connection we last let go: its address and the number our next packet on it would have
+    // carried, so "reconnect now" reads as its next packet there (see SendReconnectKick).
+    Endpoint m_DroppedFrom {};
+    uint16_t m_DroppedSeq = 0;
+    int m_KicksSent = 0;
+    Endpoint m_StaleFrom {};
+    double m_StaleUntil = -1.0;
+    bool m_StaleTold = false;
 
     void UpdateScene();
     void UpdateAvatar(double p_Now);
@@ -525,7 +577,51 @@ private:
     // p_Decided is set when it is settled either way.
     bool MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8_t p_Ours, bool& p_Decided);
     std::unordered_set<uint64_t> m_KillRequested;           // client: kill requests already sent
-    std::unordered_set<uint64_t> m_KillApplied;             // client: host deaths already applied locally
+
+    // A partner's kill being applied here: when it was last tried and how often. Tried again while
+    // the NPC stays alive (see killRetryInterval). Client: the host's deaths; host: the client's
+    // kill requests.
+    struct KillTry {
+        double at = 0.0;
+        int tries = 0;
+    };
+    std::unordered_map<uint64_t, KillTry> m_KillApplied;
+    // Kills the partner's NPC there: now, or again if the last try didn't take. False once given up.
+    void ApplyPartnerKill(uint64_t p_Id, bool p_AliveHere, double p_Now);
+    // The same for a partner's knock-out (v4): retried soon while it stays standing here.
+    std::unordered_map<uint64_t, KillTry> m_KoApplied;
+    void RetryPartnerKnockOut(const NpcState& p_Npc, double p_Now);
+    // The sync check found it down in the game that runs it and up here (see checkKillRounds).
+    void PutDownForCheck(uint64_t p_Id, bool p_KnockedOut, double p_Now);
+    // Deaths and knock-outs this game told the partner in this mission (kept across reconnects,
+    // cleared with the scene), told again whenever a sync starts (see RetellOwnDowns).
+    std::unordered_set<uint64_t> m_MyDeathsTold;
+    std::unordered_set<uint64_t> m_MyDownsTold;
+    bool m_RetellDue = false;
+    void RetellOwnDowns();
+    // While a mission we played together goes on without the partner (the link is down, they are
+    // reconnecting or reloading): our own kills and knock-outs are noted all the same, to be told
+    // when we are together again (see RetellOwnDowns). Each NPC's last state, and since when it
+    // reads as dead.
+    struct OwnSeen {
+        bool alive = true;
+        bool down = false;
+        double deadAt = -1.0;
+        double downAt = -1.0;
+    };
+    std::unordered_map<uint64_t, OwnSeen> m_OwnSeen;
+    bool m_CoopMission = false; // together in this mission at some point (cleared with the scene)
+    double m_NextOwnScan = 0.0;
+    void ObserveOwnDowns(double p_Now, bool p_Synced);
+
+    // Host: when to tell our bodies again after the partner (re)joined (see bodyResendFirst); 0: not due.
+    double m_NextOwnerRefresh = 0.0; // host: when the whole owner list goes again (see ownerRefreshInterval)
+    // NPCs the partner's sync check had down there (their game runs them) and up here: how many
+    // checks running, and how many fresh rounds of tries the check started (see checkKillRounds).
+    std::unordered_map<uint64_t, int> m_CheckDownSeen;
+    std::unordered_map<uint64_t, int> m_CheckRounds;
+    double m_BodyResendAt = 0.0;
+    double m_BodyResendAgainAt = 0.0;
 
     struct SentNpc {
         Transform xf;

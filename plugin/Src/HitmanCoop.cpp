@@ -643,6 +643,10 @@ void HitmanCoop::LoadSettings() {
         SteamLink::SetPlayedWith(m_PlayedWith);
     }
     m_World.SetInstinctToggle(GetSettingBool("partner", "instinct_toggle", false));
+    // Experimental: the partner's stand-in wears their real 47 suit instead of a civilian outfit
+    // with 47's head. Off by default: an NPC in one of 47's suits crashed the game when it reacted
+    // to a kill (Paris, 3.280.0). Set [partner] real_suits = true in HitmanCoop.ini to try it.
+    m_World.SetHeroSuitStandIn(GetSettingBool("partner", "real_suits", false));
     m_HudScale = std::clamp(static_cast<float>(GetSettingDouble("general", "hud_scale", 1.0)), 0.75f, 1.75f);
     m_HudOpacity = std::clamp(static_cast<float>(GetSettingDouble("general", "hud_opacity", 0.45)), 0.f, 1.f);
     m_ShowCompass = GetSettingBool("general", "show_compass", false);
@@ -1121,7 +1125,8 @@ void HitmanCoop::UpdateReconnect(double p_Now) {
 
     // A dropped connection to a host we were playing with (not a refusal, not leaving) comes back
     // by itself: up to 6 tries in about a minute.
-    constexpr double c_Waits[] = { 2.0, 4.0, 6.0, 10.0, 15.0, 20.0 };
+    // The first try soon (1 s): after a freeze the host tells us at once that it let our connection go.
+    constexpr double c_Waits[] = { 1.0, 4.0, 6.0, 10.0, 15.0, 20.0 };
     constexpr int c_Tries = static_cast<int>(sizeof(c_Waits) / sizeof(c_Waits[0]));
 
     if (!s_Status.lostConnection || !m_LastJoin || !m_JoinedOnce || !m_AutoReconnectSetting || m_ReconnectAttempt >= c_Tries) {

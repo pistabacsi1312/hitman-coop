@@ -8,6 +8,8 @@ namespace coop {
 static constexpr size_t c_HeaderSize = 2 + 2 + 2 + 4 + 1;
 static constexpr size_t c_MessageHeaderMax = 1 + 1 + 2 + 2;
 static constexpr uint8_t c_FlagReliable = 1;
+// More packets ahead than a live connection can skip (see Receive).
+static constexpr uint16_t c_ForeignJump = 1024;
 
 Connection::Connection(Endpoint p_Remote, uint16_t p_InitialSeq, uint16_t p_InitialReliableId) :
     m_Remote(p_Remote),
@@ -148,7 +150,12 @@ void Connection::WritePacket(
 
     s_Writer.U16(kPacketMagic);
     s_Writer.U16(s_Seq);
-    s_Writer.U16(m_RemoteSeq);
+    // Nothing received yet: an ack the other end can't take for one of its packets. Sent as 0, it
+    // acked their packet 0 before it came: the host's Welcome travels in its first packet, and
+    // when that one was lost it was never sent again ("No answer from the host", a join or a
+    // reconnect stuck; a few joins in a hundred on a link losing 3%). Their sequence numbers start
+    // at 0 and a connection times out long before it could have sent 32768 packets.
+    s_Writer.U16(m_HasRemoteSeq ? m_RemoteSeq : static_cast<uint16_t>(0x8000));
     s_Writer.U32(m_HasRemoteSeq ? m_RecvBits : 0);
     s_Writer.U8(static_cast<uint8_t>(p_Messages.size()));
 
@@ -243,6 +250,19 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     }
 
     if (!s_Reader.AtEnd() || s_Messages.size() != s_Count) {
+        ++m_Stats.packetsMalformed;
+        return false;
+    }
+
+    // A packet far ahead of what this connection has been getting, while it has been getting them
+    // just now: one of an earlier connection from the same address (Steam's is always the same),
+    // still on its way when this one started. Taken, it moved this connection's count thousands
+    // ahead, and every packet of the real one read as an old duplicate from then on: the rejoined
+    // client's "ready" never came and the host never took it back into the mission (a soak
+    // session's find). A gap that long in one connection is over 10 s of lost packets (it would
+    // have timed out); after a quiet spell (our own freeze) one is still taken.
+    if (m_HasRemoteSeq && SeqGreater(s_Seq, m_RemoteSeq) && static_cast<uint16_t>(s_Seq - m_RemoteSeq) > c_ForeignJump &&
+        p_Now - m_LastReceiveTime < 1.0) {
         ++m_Stats.packetsMalformed;
         return false;
     }
@@ -378,6 +398,7 @@ void Connection::DeliverReliable(uint16_t p_Id, MsgType p_Type, std::vector<uint
     }
 
     m_Inbox.push_back({ p_Type, std::move(p_Payload) });
+    m_DeliveredReliable = true;
     ++m_NextExpectedReliable;
 
     for (auto s_It = m_ReliableBuffer.find(m_NextExpectedReliable); s_It != m_ReliableBuffer.end();

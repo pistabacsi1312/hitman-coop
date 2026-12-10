@@ -840,3 +840,106 @@ TEST(Interpolation_CorrectionPolicy) {
     const auto s_Half = p.Blend(a, b, 0.125f); // 4/s * 0.125 s = halfway
     CHECK(std::fabs(s_Half.pos.x - 5.f) < 1e-4f);
 }
+
+// Nothing received yet, a connection must not ack the other end's packet 0: the host's Welcome
+// went in its first packet, and lost, it was taken for acked by the client's Hello resends and
+// never sent again (a join stuck on "No answer from the host").
+TEST(Connection_NoAckBeforeAnythingCame) {
+    Connection s_Host(Endpoint { 0x0A000002, 50000 });
+    Connection s_Client(Endpoint { 0x0A000001, kDefaultPort });
+    std::vector<std::vector<uint8_t>> s_Out;
+
+    s_Host.SendReliable(MsgType::Welcome, { 1, 2, 3 });
+    s_Host.Flush(0.0, s_Out); // packet 0, with the Welcome: lost
+    s_Out.clear();
+
+    // The client's Hello (resent): it has heard nothing yet.
+    s_Client.SendReliable(MsgType::Hello, { 4 });
+    s_Client.Flush(0.1, s_Out);
+    REQUIRE(!s_Out.empty());
+
+    for (const auto& s_Datagram : s_Out)
+        s_Host.Receive(s_Datagram.data(), s_Datagram.size(), 0.15);
+
+    // The Welcome goes again and arrives.
+    bool s_Welcomed = false;
+
+    for (double s_Now = 0.2; s_Now < 3.0 && !s_Welcomed; s_Now += 0.05) {
+        s_Out.clear();
+        s_Host.Flush(s_Now, s_Out);
+
+        for (const auto& s_Datagram : s_Out)
+            s_Client.Receive(s_Datagram.data(), s_Datagram.size(), s_Now);
+
+        Message s_Msg;
+        while (s_Client.PopMessage(s_Msg))
+            s_Welcomed = s_Welcomed || s_Msg.type == MsgType::Welcome;
+    }
+
+    CHECK_MSG(s_Welcomed, "the Welcome lost in the host's first packet was never sent again");
+}
+
+// A packet of an earlier connection from the same address, still on its way, arrives just after a
+// new connection began: it must not move the new one's count, or every real packet after it reads
+// as an old duplicate (a rejoined client's "ready" never reached the host).
+TEST(Connection_StrayPacketOfAnOldConnectionIsIgnored) {
+    const Endpoint s_Peer { 0x0A000002, 50000 };
+    Connection s_Old(Endpoint { 0x0A000001, kDefaultPort }, 9000); // the client's old connection, far along
+    Connection s_New(Endpoint { 0x0A000001, kDefaultPort });       // its new one
+    Connection s_Host(s_Peer);
+    std::vector<std::vector<uint8_t>> s_Out;
+
+    s_New.SendReliable(MsgType::Hello, { 1 });
+    s_New.Flush(0.0, s_Out);
+    for (const auto& s_D : s_Out) s_Host.Receive(s_D.data(), s_D.size(), 0.01);
+    s_Out.clear();
+
+    // The stray one.
+    s_Old.SendUnreliable(MsgType::AvatarState, { 2 });
+    s_Old.Flush(0.02, s_Out);
+    for (const auto& s_D : s_Out) s_Host.Receive(s_D.data(), s_D.size(), 0.03);
+    s_Out.clear();
+
+    // The new connection goes on: its next reliable message arrives.
+    s_New.SendReliable(MsgType::SceneReady, { 3 });
+    s_New.Flush(0.05, s_Out);
+    for (const auto& s_D : s_Out) s_Host.Receive(s_D.data(), s_D.size(), 0.06);
+
+    bool s_Ready = false;
+    Message s_Msg;
+    while (s_Host.PopMessage(s_Msg))
+        s_Ready = s_Ready || s_Msg.type == MsgType::SceneReady;
+
+    CHECK_MSG(s_Ready, "a stray packet of the old connection hid the new connection's messages");
+}
+
+// After a quiet spell (our own game froze) a big jump in the count is still taken: the peer went on
+// sending and most of it was lost meanwhile.
+TEST(Connection_BigJumpAfterAQuietSpellIsTaken) {
+    Connection s_A(Endpoint { 0x0A000001, kDefaultPort });
+    Connection s_B(Endpoint { 0x0A000002, 50000 });
+    std::vector<std::vector<uint8_t>> s_Out;
+
+    s_A.SendUnreliable(MsgType::AvatarState, { 1 });
+    s_A.Flush(0.0, s_Out);
+    for (const auto& s_D : s_Out) s_B.Receive(s_D.data(), s_D.size(), 0.0);
+
+    // 2000 packets lost while B was frozen.
+    for (int i = 0; i < 2000; ++i) {
+        s_Out.clear();
+        s_A.SendUnreliable(MsgType::AvatarState, { 1 });
+        s_A.Flush(0.01 * i, s_Out);
+    }
+
+    s_Out.clear();
+    s_A.SendReliable(MsgType::Chat, { 5 });
+    s_A.Flush(20.0, s_Out);
+    for (const auto& s_D : s_Out) s_B.Receive(s_D.data(), s_D.size(), 20.0);
+
+    bool s_Got = false;
+    Message s_Msg;
+    while (s_B.PopMessage(s_Msg))
+        s_Got = s_Got || s_Msg.type == MsgType::Chat;
+
+    CHECK_MSG(s_Got, "after a quiet spell, the peer's packets were taken for strays");
+}

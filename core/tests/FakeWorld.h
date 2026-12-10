@@ -138,12 +138,30 @@ public:
     std::unordered_set<uint64_t> noKillEvent;
     bool KilledHere(uint64_t p_Id) const override { return !noKillEvent.count(p_Id); }
 
+    // How many KillNpc calls for an NPC do nothing first (the game's kill didn't take: a target
+    // in a setpiece or a scripted act, say).
+    std::unordered_map<uint64_t, int> killFails;
+
     void KillNpc(uint64_t p_Id) override {
         ++killCalls[p_Id];
+        // As in the game: a kill made for the partner raises no Kill event of ours (see KilledHere).
+        noKillEvent.insert(p_Id);
+
+        if (auto s_Fail = killFails.find(p_Id); s_Fail != killFails.end() && s_Fail->second > 0) {
+            --s_Fail->second;
+            return;
+        }
 
         if (auto s_It = npcs.find(p_Id); s_It != npcs.end())
             s_It->second.flags &= ~coop::NpcFlag_Alive;
     }
+
+    int bodyResends = 0;
+    void ResendBodies() override { ++bodyResends; }
+
+    // The mission's targets (contract targets).
+    std::unordered_set<uint64_t> targets;
+    bool IsTarget(uint64_t p_Id) const override { return targets.count(p_Id) != 0; }
 
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override {
         p_Out.insert(p_Out.end(), itemChanges.begin(), itemChanges.end());
@@ -171,8 +189,14 @@ public:
     bool IsLocallyPaused() const override { return paused; }
     void SetPartnerPaused(bool p_Paused) override { heldPaused = p_Paused; }
     void RestartMission() override { ++restarts; }
+    std::unordered_map<uint64_t, int> knockFails; // like killFails, for knock-outs
     void KnockOutNpc(uint64_t p_Id) override {
         ++knockOuts[p_Id];
+
+        if (auto s_Fail = knockFails.find(p_Id); s_Fail != knockFails.end() && s_Fail->second > 0) {
+            --s_Fail->second;
+            return;
+        }
 
         if (auto s_It = npcs.find(p_Id); s_It != npcs.end())
             s_It->second.flags |= coop::NpcFlag_Pacified;

@@ -73,6 +73,11 @@ public:
     const Endpoint& Remote() const { return m_Remote; }
     double LastReceiveTime() const { return m_LastReceiveTime; }
     bool HasReceived() const { return m_HasRemoteSeq; }
+    // The number the next packet sent will carry (see Session::SendReconnectKick).
+    uint16_t NextLocalSeq() const { return m_LocalSeq; }
+    // A reliable message was delivered in order: the other end started this connection with us
+    // (its first reliable message, a Hello, came), not one it began with someone before.
+    bool HasDeliveredReliable() const { return m_DeliveredReliable; }
     bool Overflowed() const { return m_Overflowed; }
     ConnectionStats Stats() const;
 
@@ -124,6 +129,7 @@ private:
     std::deque<PendingReliable> m_PendingReliable;
 
     uint16_t m_NextExpectedReliable;
+    bool m_DeliveredReliable = false;
     std::map<uint16_t, Message> m_ReliableBuffer;
 
     // Unreliable messages waiting to go. One that doesn't fit this flush (kMaxPacketsPerFlush) goes

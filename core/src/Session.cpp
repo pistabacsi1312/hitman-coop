@@ -24,6 +24,13 @@ static constexpr double c_HandshakeTimeout = 5.0;
 static constexpr double c_ReplaceSilence = 2.5;
 // A frame gap this long is our own stall: the partner isn't timed out for what we didn't read.
 static constexpr double c_StallGap = 1.5;
+// Silent to a partner on a stale connection while they keep sending on it, and this long after
+// (see MuteStalePeer).
+static constexpr double c_StaleQuiet = 3.0;
+// What the host's "reconnect now" to a partner on a stale connection says (see SendReconnectKick).
+// The client that reads it reconnects at once, instead of after its 10 s timeout.
+static const char* const c_FullReason = "This session already has two players.";
+static const char* const c_ReconnectReason = "reconnect: the host let this connection go";
 static constexpr double c_PoseHold = 1.5; // a puppet keeps its last pose this long without a new one
 
 // Tools (the connection test, the bot) send no game version, so they never trigger the warning.
@@ -83,7 +90,7 @@ void Session::Host(std::unique_ptr<IDatagramSocket> p_Socket) {
 
 void Session::Join(std::unique_ptr<IDatagramSocket> p_Socket, const Endpoint& p_Host, double p_Now) {
     m_Socket = std::move(p_Socket);
-    m_Conn = std::make_unique<Connection>(p_Host);
+    m_Conn = std::make_unique<Connection>(p_Host, NewSeqBase(p_Now));
     m_Role = SessionRole::Client;
     m_State = SessionState::Connecting;
     m_Message = "Connecting to " + p_Host.ToString() + "...";
@@ -161,6 +168,12 @@ void Session::Fail(const std::string& p_Reason) {
 
 void Session::DropPeer(const std::string& p_Reason) {
     Log(LogLevel::Info, "net", "partner gone: %s%s", p_Reason.c_str(), LinkSummary().c_str());
+
+    if (m_Conn) {
+        m_DroppedFrom = m_Conn->Remote();
+        m_DroppedSeq = m_Conn->NextLocalSeq();
+        m_KicksSent = 0;
+    }
     ResetSceneState();
     m_PeerScene = {};
     m_Conn.reset();
@@ -191,6 +204,11 @@ void Session::ResetSceneState() {
     m_ClientNpcAlive.clear();
     m_KillRequested.clear();
     m_KillApplied.clear();
+    m_KoApplied.clear();
+    m_CheckDownSeen.clear();
+    m_CheckRounds.clear();
+    m_BodyResendAt = 0.0;
+    m_BodyResendAgainAt = 0.0;
     m_NpcSent.clear();
     m_KnownDown.clear();
     m_PoseSent.clear();
@@ -200,6 +218,10 @@ void Session::ResetSceneState() {
 
 void Session::OnLocalSceneLoaded() {
     ResetSceneState();
+    m_MyDeathsTold.clear();
+    m_MyDownsTold.clear();
+    m_OwnSeen.clear();
+    m_CoopMission = false;
     m_LocalInScene = true;
 
     if (m_Role == SessionRole::Host) {
@@ -226,6 +248,10 @@ void Session::OnLocalSceneLoaded() {
 
 void Session::OnLocalSceneUnloaded() {
     ResetSceneState();
+    m_MyDeathsTold.clear();
+    m_MyDownsTold.clear();
+    m_OwnSeen.clear();
+    m_CoopMission = false;
     m_LocalInScene = false;
 
     if (m_Role == SessionRole::Host) {
@@ -438,8 +464,22 @@ uint32_t Session::SyncedEpoch() const {
 }
 
 void Session::Tick(double p_Now, float p_Dt) {
-    if (m_Role == SessionRole::None)
+    // Our own kills, even while the partner is away: see ObserveOwnDowns. Connected, it rides on
+    // the NPC scan below (one walk of the level's actors a scan, the costliest thing the mod does);
+    // otherwise (no session while reconnecting, or waiting for the partner) on its own, as often.
+    const bool s_OwnScanDue = m_CoopMission && m_LocalInScene && m_World.IsInScene() && p_Now >= m_NextOwnScan;
+
+    if (s_OwnScanDue)
+        m_NextOwnScan = p_Now + 1.0 / m_Config.npcScanRate;
+
+    if (m_Role == SessionRole::None) {
+        if (s_OwnScanDue) {
+            m_NpcCacheValid = false;
+            ObserveOwnDowns(p_Now, false);
+        }
+
         return;
+    }
 
     m_TickNow = p_Now;
 
@@ -520,6 +560,9 @@ void Session::Tick(double p_Now, float p_Dt) {
         if (p_Now >= m_NextNpcScan) {
             m_NextNpcScan = std::max(m_NextNpcScan + 1.0 / m_Config.npcScanRate, p_Now);
 
+            if (m_CoopMission && m_LocalInScene && m_World.IsInScene())
+                ObserveOwnDowns(p_Now, IsSynced());
+
             if (m_Role == SessionRole::Host)
                 UpdateNpcsHost(p_Now);
             else
@@ -528,6 +571,8 @@ void Session::Tick(double p_Now, float p_Dt) {
             m_NpcScanDt = 0.f;
         }
     }
+    else if (s_OwnScanDue)
+        ObserveOwnDowns(p_Now, false); // connecting, or waiting for the partner to come back
 
     FlushTo(p_Now);
 }
@@ -557,22 +602,65 @@ void Session::ReceivePackets(double p_Now) {
             continue;
 
         if (m_Role == SessionRole::Host) {
+            // A partner we let go, still on their old connection: silent to them until they say
+            // hello again (see MuteStalePeer).
+            if (m_StaleUntil > p_Now && s_From == m_StaleFrom && (!m_Conn || m_Conn->Remote() == s_From)) {
+                if (!CarriesHello(s_From, s_Buffer, static_cast<size_t>(s_Size), p_Now)) {
+                    m_StaleUntil = std::max(m_StaleUntil, p_Now + c_StaleQuiet);
+                    SendReconnectKick(s_From, p_Now);
+                    continue;
+                }
+
+                Log(LogLevel::Info, "net", "the partner we let go says hello again: letting them in");
+                m_StaleUntil = -1.0;
+                m_Conn.reset();
+            }
+
+            // Our partner, from the same address (Steam always is), saying hello again: their game
+            // gave up on this connection (it timed out there first, or restarted) and starts a new
+            // one. Their new packets went into the old connection here, the Hello was ignored, and
+            // they got "No answer from the host" every try while their tries kept the old one alive.
+            if (m_Conn && m_PeerHandshaken && s_From == m_Conn->Remote() && p_Now - m_PeerAcceptedAt > c_HandshakeTimeout &&
+                CarriesHello(s_From, s_Buffer, static_cast<size_t>(s_Size), p_Now)) {
+                Log(LogLevel::Info, "net", "the partner started a new connection (their game reconnected): the old one goes");
+                DropPeer((m_PeerName.empty() ? std::string("Your friend") : m_PeerName) + " reconnected.");
+            }
+
             if (!m_Conn) {
-                m_Conn = std::make_unique<Connection>(s_From);
+                m_Conn = std::make_unique<Connection>(s_From, NewSeqBase(p_Now));
                 m_PeerAcceptedAt = p_Now;
                 m_PeerHandshaken = false;
             }
             else if (s_From != m_Conn->Remote()) {
                 // Our partner, silent a while, is most likely this newcomer reconnecting from a new
-                // address: make room (a partner who said they are loading keeps their place).
-                if (p_Now - m_Conn->LastReceiveTime() > c_ReplaceSilence && p_Now >= m_PeerBusyUntil) {
+                // address: make room (a partner who said they are loading keeps their place). Or the
+                // newcomer says hello with our partner's name: they reconnected (v5). After our own
+                // freeze their old connection seemed alive (its queued packets were read just now)
+                // and the new one was refused for good ("already has two players"), co-op over.
+                MsgHello s_Again;
+                // Names alone don't tell (everyone starts as "Agent"): only right after our own freeze
+                // (when the old connection's latest packets were ones queued meanwhile) or with the old
+                // connection quiet for a second, never with our partner plainly still there.
+                const bool s_OldMayBeGone = p_Now < m_StallGraceUntil || p_Now - m_Conn->LastReceiveTime() > 1.0;
+                const bool s_SamePlayer = m_PeerHandshaken && s_OldMayBeGone && ReadHello(s_From, s_Buffer, static_cast<size_t>(s_Size), p_Now, s_Again) &&
+                    !m_PeerName.empty() && s_Again.playerName == m_PeerName;
+
+                // A half-open one (no hello yet: stray packets of a connection we let go) holds no
+                // partner: a newcomer's hello takes its place.
+                const bool s_HalfOpen = !m_PeerHandshaken && CarriesHello(s_From, s_Buffer, static_cast<size_t>(s_Size), p_Now);
+
+                if (s_SamePlayer || s_HalfOpen || (p_Now - m_Conn->LastReceiveTime() > c_ReplaceSilence && p_Now >= m_PeerBusyUntil)) {
+                    if (s_SamePlayer)
+                        Log(LogLevel::Info, "net", "%s says hello again from %s: they reconnected, the old connection goes", m_PeerName.c_str(),
+                            s_From.ToString().c_str());
+
                     DropPeer((m_PeerName.empty() ? std::string("Your friend") : m_PeerName) + " lost connection.");
-                    m_Conn = std::make_unique<Connection>(s_From);
+                    m_Conn = std::make_unique<Connection>(s_From, NewSeqBase(p_Now));
                     m_PeerAcceptedAt = p_Now;
                     m_PeerHandshaken = false;
                 }
                 else {
-                    RejectStranger(s_From, "This session already has two players.");
+                    RejectStranger(s_From, c_FullReason);
                     continue;
                 }
             }
@@ -591,6 +679,97 @@ void Session::ReceivePackets(double p_Now) {
     }
 }
 
+void Session::MuteStalePeer(double p_Now) {
+    if (!m_Conn)
+        return;
+
+    m_StaleFrom = m_Conn->Remote();
+    m_StaleUntil = p_Now + c_StaleQuiet;
+    SendReconnectKick(m_StaleFrom, p_Now);
+    Log(LogLevel::Info, "net", "%s talks on the connection we let go instead of saying hello: silent to them until they reconnect",
+        m_StaleFrom.ToString().c_str());
+
+    if (!m_StaleTold) {
+        m_StaleTold = true;
+        m_World.Notify("Your friend's game is back, but on the old connection: it reconnects by itself in a few seconds.");
+    }
+
+    m_Conn.reset();
+    m_PeerHandshaken = false;
+    m_State = SessionState::Listening;
+}
+
+// A partner on a connection we let go: told to reconnect now (v4; before, they waited out their
+// 10 s timeout, with us silent). Their old connection only reads packets numbered after the last
+// it saw, which we don't know: so the message goes 4 times, numbered a quarter of the range apart,
+// and one of those is always "next" to it. Unreliable (their old connection's reliable count is
+// lost with ours). At most once a second.
+// Where a new connection's packet numbers start (v6). From 0 every time, two connections from one
+// address (a quick second join, a reconnect over Steam) used the same numbers: a packet of the one
+// given up on was taken for the new one's (as a duplicate, and acked), and its "ready" never came.
+// Different for every connection, and alike for the same moment and player (the tests repeat).
+uint16_t Session::NewSeqBase(double p_Now) {
+    uint64_t s_Mix = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(p_Now * 1000003.0) ^ (++m_ConnCount * 0xBF58476D1CE4E5B9ull);
+
+    for (const char c : m_Config.playerName)
+        s_Mix = (s_Mix ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+
+    s_Mix ^= s_Mix >> 31;
+    s_Mix *= 0x94D049BB133111EBull;
+    s_Mix ^= s_Mix >> 29;
+    return static_cast<uint16_t>(s_Mix);
+}
+
+void Session::SendReconnectKick(const Endpoint& p_To, double p_Now) {
+    if (!m_Socket || p_Now - m_LastKickAt < 1.0)
+        return;
+
+    m_LastKickAt = p_Now;
+
+    // Numbered as our next packets on the connection we let go would have been (a few apart, as
+    // the earlier tries may have been lost), and, for any other, a quarter of the range apart.
+    std::vector<uint16_t> s_Bases;
+
+    if (p_To == m_DroppedFrom) {
+        s_Bases.push_back(static_cast<uint16_t>(m_DroppedSeq + 1 + m_KicksSent * 4));
+        s_Bases.push_back(static_cast<uint16_t>(m_DroppedSeq + 3 + m_KicksSent * 4));
+        ++m_KicksSent;
+    }
+
+    for (uint32_t s_Base = 0; s_Base < 65536; s_Base += 16384)
+        s_Bases.push_back(static_cast<uint16_t>(s_Base));
+
+    for (const uint16_t s_Base : s_Bases) {
+        Connection s_Kick(p_To, s_Base);
+        s_Kick.SendUnreliable(MsgType::Disconnect, Encode(MsgReject { c_ReconnectReason }));
+        std::vector<std::vector<uint8_t>> s_Out;
+        s_Kick.Flush(p_Now, s_Out);
+
+        for (const auto& s_Datagram : s_Out)
+            m_Socket->SendTo(p_To, s_Datagram.data(), s_Datagram.size());
+    }
+}
+
+bool Session::CarriesHello(const Endpoint& p_From, const uint8_t* p_Data, size_t p_Size, double p_Now) {
+    MsgHello s_Hello;
+    return ReadHello(p_From, p_Data, p_Size, p_Now, s_Hello);
+}
+
+bool Session::ReadHello(const Endpoint& p_From, const uint8_t* p_Data, size_t p_Size, double p_Now, MsgHello& p_Out) {
+    Connection s_Probe(p_From);
+
+    if (!s_Probe.Receive(p_Data, p_Size, p_Now))
+        return false;
+
+    Message s_Msg;
+
+    while (s_Probe.PopMessage(s_Msg))
+        if (s_Msg.type == MsgType::Hello && Decode(s_Msg.payload, p_Out))
+            return true;
+
+    return false;
+}
+
 void Session::RejectStranger(const Endpoint& p_From, const std::string& p_Reason) {
     Connection s_Temp(p_From);
     s_Temp.SendReliable(MsgType::Reject, Encode(MsgReject { p_Reason }));
@@ -603,9 +782,15 @@ void Session::RejectStranger(const Endpoint& p_From, const std::string& p_Reason
 }
 
 void Session::HandleMessage(const Message& p_Msg, double p_Now) {
-    // Until the handshake is done, only handshake messages count.
-    if (m_Role == SessionRole::Host && !m_PeerHandshaken && p_Msg.type != MsgType::Hello)
+    // Until the handshake is done, only handshake messages count. A connection's first messages
+    // are its Hello (reliable, so delivered first): anything else is a partner we let go who
+    // carries on on the old connection (see MuteStalePeer).
+    if (m_Role == SessionRole::Host && !m_PeerHandshaken && p_Msg.type != MsgType::Hello) {
+        if (m_Conn && !m_Conn->HasDeliveredReliable())
+            MuteStalePeer(p_Now);
+
         return;
+    }
 
     if (m_Role == SessionRole::Client && m_State == SessionState::Connecting && p_Msg.type != MsgType::Welcome &&
         p_Msg.type != MsgType::Reject)
@@ -657,8 +842,14 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::Reject: {
             MsgReject s_Reject;
 
-            if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Reject))
+            if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Reject)) {
                 Fail("The host refused the connection: " + s_Reject.reason);
+
+                // Refused as a third player while the host still held our old connection (a race on
+                // reconnecting): worth another try, the host lets that one go soon (v5).
+                if (s_Reject.reason == c_FullReason)
+                    m_LostConnection = true;
+            }
 
             break;
         }
@@ -669,6 +860,15 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
 
             if (m_Role == SessionRole::Host)
                 DropPeer(m_PeerName + " left (" + s_Bye.reason + ").");
+            else if (s_Bye.reason == c_ReconnectReason) {
+                // The host let our connection go while we were away (a freeze, a long load): a new
+                // one at once (the plugin's auto-reconnect). Not on a connection a few seconds old: a
+                // late copy of that message must not end the new connection it was meant to bring.
+                if (m_State == SessionState::Connected && p_Now - m_ConnectedAt > 3.0) {
+                    Fail("Your game was away for a moment: reconnecting.");
+                    m_LostConnection = true;
+                }
+            }
             else
                 Fail("The host ended the session (" + s_Bye.reason + ").");
 
@@ -912,6 +1112,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             }
 
             m_World.KnockOutNpc(s_Down.id);
+            m_KoApplied[s_Down.id] = { p_Now, 1 }; // tried again while it stays standing (RetryPartnerKnockOut)
             break;
         }
 
@@ -941,8 +1142,16 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::NpcOwners: {
             MsgNpcOwners s_Owners;
 
-            if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Owners) && s_Owners.epoch == m_Epoch && IsSynced())
+            if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Owners) && s_Owners.epoch == m_Epoch && IsSynced()) {
+                // Changes, or the host's whole list (see ownerRefreshInterval): only what differs
+                // from ours is a change here.
+                std::erase_if(s_Owners.owners, [&](const NpcOwnership& p_Own) { return OwnerOf(p_Own.id) == p_Own.owner; });
+
+                if (!s_Owners.owners.empty())
+                    Log(LogLevel::Info, "npc", "%zu NPCs change hands (as the host has them)", s_Owners.owners.size());
+
                 SetOwners(s_Owners.owners);
+            }
 
             break;
         }
@@ -993,9 +1202,21 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 break;
 
             // Only kill NPCs we know are alive; the death is then announced back by UpdateNpcsHost.
-            if (const auto s_It = m_HostNpcAlive.find(s_Request.id); s_It != m_HostNpcAlive.end() && s_It->second) {
+            // Tried again there while it stays alive (see ApplyPartnerKill).
+            // (Not seen yet since the sync started: looked up now. A rejoining client tells its
+            // kills again first thing, see RetellOwnDowns.)
+            bool s_AliveHere = false;
+
+            if (const auto s_It = m_HostNpcAlive.find(s_Request.id); s_It != m_HostNpcAlive.end())
+                s_AliveHere = s_It->second;
+            else
+                for (const auto& s_Npc : Npcs())
+                    if (s_Npc.id == s_Request.id)
+                        s_AliveHere = s_Npc.Alive();
+
+            if (s_AliveHere) {
                 Log(LogLevel::Debug, "npc", "client killed %016llx: killed here too", static_cast<unsigned long long>(s_Request.id));
-                m_World.KillNpc(s_Request.id);
+                ApplyPartnerKill(s_Request.id, true, p_Now);
             }
             else
                 Log(LogLevel::Debug, "npc", "client asked to kill %016llx, which isn't alive here", static_cast<unsigned long long>(s_Request.id));
@@ -1092,6 +1313,7 @@ void Session::HandleHello(const MsgHello& p_Hello, double p_Now) {
     m_Conn->SendReliable(MsgType::Welcome, Encode(s_Welcome));
 
     m_PeerHandshaken = true;
+    m_StaleTold = false;
     m_PeerName = p_Hello.playerName.empty() ? "Your friend" : p_Hello.playerName;
     m_PeerGameVersion = p_Hello.gameVersion;
     m_PeerModVersion = p_Hello.modVersion;
@@ -1192,6 +1414,18 @@ void Session::OnSyncChanged(bool p_Synced) {
 
         if (m_HasRemoteOutfit)
             m_World.SetRemoteOutfit(m_RemoteOutfit);
+
+        // What this game told during this mission goes again (see RetellOwnDowns).
+        m_RetellDue = true;
+        m_CoopMission = true;
+
+        // The partner's mission may have just started over (they joined late, or again after a
+        // crash): our bodies lie where they lie, theirs where those NPCs stood. Told again once
+        // their game has had time to apply our deaths and knock-outs.
+        if (m_Role == SessionRole::Host) {
+            m_BodyResendAt = m_TickNow + m_Config.bodyResendFirst;
+            m_BodyResendAgainAt = m_TickNow + m_Config.bodyResendSecond;
+        }
 
         Log(LogLevel::Info, "sync", "together in the mission (epoch %u, %s)", m_Epoch, m_World.CurrentScene().scene.c_str());
         m_World.Notify("Co-op active: " + m_PeerName + " is in the mission with you.");
@@ -1328,6 +1562,15 @@ void Session::UpdateItems() {
     if (!IsSynced())
         return;
 
+    // Our bodies told again (see OnSyncChanged): they come with this round's item changes.
+    for (double* s_At : { &m_BodyResendAt, &m_BodyResendAgainAt }) {
+        if (*s_At > 0.0 && m_TickNow >= *s_At) {
+            *s_At = 0.0;
+            Log(LogLevel::Info, "npc", "telling the partner where every body lies again");
+            m_World.ResendBodies();
+        }
+    }
+
     m_ItemScratch.clear();
     m_World.CollectItemChanges(m_ItemScratch);
 
@@ -1376,21 +1619,238 @@ bool Session::MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8
         return true;
     }
 
-    if (p_Now - s_Since > m_Config.killEvidenceWait) {
+    // No Kill event here and not ours to run: told once it has stayed dead deathHold on end (every
+    // NPC, targets or not). A puppet that only reads as dead does so for a moment, then stands
+    // again (that was the "targets dying at random" of 0.13/0.14: told at once). One dead here
+    // for good is dead, and a target alive in one game only is a mission one player can't finish.
+    // Was: never told (8 s for targets); a player wanted the partner's kills within 2 s or so.
+    if (p_Now - s_Since >= m_Config.deathHold) {
         p_Decided = true;
         m_DeadSince.erase(p_Id);
-        Log(LogLevel::Info, "npc", "%016llx reads as dead here, but the partner's game runs it and nothing killed it here: not told, their game decides",
-            static_cast<unsigned long long>(p_Id));
+        Log(LogLevel::Info, "npc", "%s%016llx has stayed dead here %.1f s with no Kill event matched: told",
+            m_World.IsTarget(p_Id) ? "target " : "", static_cast<unsigned long long>(p_Id), m_Config.deathHold);
+        return true;
     }
 
     return false;
+}
+
+void Session::ObserveOwnDowns(double p_Now, bool p_Synced) {
+    (void)p_Synced;
+
+    for (const auto& s_Npc : Npcs()) {
+        const bool s_Alive = s_Npc.Alive();
+        const bool s_Down = KnockedOut(s_Npc);
+        auto [s_It, s_New] = m_OwnSeen.try_emplace(s_Npc.id);
+        OwnSeen& s_Seen = s_It->second;
+
+        if (s_New) {
+            s_Seen.alive = s_Alive;
+            s_Seen.down = s_Down;
+            continue;
+        }
+
+        // Noted together or not: a kill seen just before the link went (its tell was still
+        // waiting, see deathConfirm) was told by nothing (a soak session's find).
+        if (s_Seen.alive && !s_Alive)
+            s_Seen.deadAt = p_Now;
+
+        // Our game's own kill (its Kill event): kept to be told again. A partner's kill applied
+        // here never counts (their Kill events aren't ours, see KilledHere).
+        // Together, the usual way tells it first (UpdateNpcsHost/Client): a second later, one it
+        // didn't (seen dead just as the link came back: it only tells what it sees die) goes now.
+        const double s_Wait = p_Synced ? m_Config.deathConfirm + 1.0 : m_Config.deathConfirm;
+
+        if (!s_Alive && s_Seen.deadAt >= 0.0) {
+            if (p_Now - s_Seen.deadAt >= s_Wait && m_World.KilledHere(s_Npc.id)) {
+                if (m_MyDeathsTold.insert(s_Npc.id).second) {
+                    Log(LogLevel::Info, "npc", "%016llx killed here %s", static_cast<unsigned long long>(s_Npc.id),
+                        p_Synced ? "and not told yet: told now" : "while the partner is away: told when we are together again");
+
+                    if (p_Synced)
+                        m_RetellDue = true;
+                }
+
+                s_Seen.deadAt = -1.0;
+            }
+            else if (p_Now - s_Seen.deadAt > m_Config.killEvidenceWait)
+                s_Seen.deadAt = -1.0;
+        }
+        else if (s_Alive)
+            s_Seen.deadAt = -1.0;
+
+        // Knocked out, and not by the partner (theirs are known before they are applied here).
+        if (!s_Seen.down && s_Down)
+            s_Seen.downAt = p_Now;
+        else if (!s_Down)
+            s_Seen.downAt = -1.0;
+
+        if (s_Seen.downAt >= 0.0 && p_Now - s_Seen.downAt >= (p_Synced ? 1.0 : 0.0)) {
+            s_Seen.downAt = -1.0;
+
+            if (!m_KnownDown.count(s_Npc.id) && m_MyDownsTold.insert(s_Npc.id).second && p_Synced)
+                m_RetellDue = true;
+        }
+
+        s_Seen.alive = s_Alive;
+        s_Seen.down = s_Down;
+    }
+}
+
+// After a sync starts again (the partner reconnected, or rejoined after a crash): every death and
+// knock-out this game told in this mission, told again if it still holds here. The partner's
+// game may have started the mission over, and its record of what we told it went with the
+// connection; deaths are only told when they happen, so nothing else would tell them again.
+void Session::RetellOwnDowns() {
+    std::unordered_map<uint64_t, const NpcState*> s_Here;
+
+    for (const auto& s_Npc : Npcs())
+        s_Here[s_Npc.id] = &s_Npc;
+
+    size_t s_Deaths = 0, s_Downs = 0;
+    std::string s_Ids;
+    const auto s_Note = [&](uint64_t p_Id, const char* p_What) {
+        if (s_Ids.size() < 300) {
+            char s_Text[40];
+            std::snprintf(s_Text, sizeof(s_Text), " %llx%s", static_cast<unsigned long long>(p_Id), p_What);
+            s_Ids += s_Text;
+        }
+    };
+
+    for (const uint64_t s_Id : m_MyDeathsTold) {
+        const auto s_It = s_Here.find(s_Id);
+
+        if (s_It == s_Here.end() || s_It->second->Alive())
+            continue;
+
+        if (m_Role == SessionRole::Host) {
+            m_HostNpcAlive[s_Id] = false;
+            m_Conn->SendReliable(MsgType::NpcDied, Encode(MsgNpcDied { m_Epoch, s_Id }));
+        }
+        else {
+            m_ClientNpcAlive[s_Id] = false;
+            m_KillRequested.insert(s_Id);
+            m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MsgNpcDied { m_Epoch, s_Id }));
+        }
+
+        s_Note(s_Id, "(dead)");
+        ++s_Deaths;
+    }
+
+    for (const uint64_t s_Id : m_MyDownsTold) {
+        const auto s_It = s_Here.find(s_Id);
+
+        if (s_It == s_Here.end() || !KnockedOut(*s_It->second))
+            continue;
+
+        m_KnownDown.insert(s_Id);
+        m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, s_Id }));
+        s_Note(s_Id, "(down)");
+        ++s_Downs;
+    }
+
+    if (s_Deaths || s_Downs)
+        Log(LogLevel::Info, "npc", "told the partner again of %zu deaths and %zu knock-outs from this mission:%s", s_Deaths, s_Downs, s_Ids.c_str());
+}
+
+void Session::PutDownForCheck(uint64_t p_Id, bool p_KnockedOut, double p_Now) {
+    if (p_KnockedOut) {
+        if (++m_CheckRounds[p_Id] > m_Config.checkKillRounds)
+            return;
+
+        Log(LogLevel::Info, "npc", "%016llx is knocked out in the game that runs it and still up here: knocked out again",
+            static_cast<unsigned long long>(p_Id));
+        m_KnownDown.insert(p_Id);
+        m_World.KnockOutNpc(p_Id);
+        return;
+    }
+
+    // A fresh round of tries once the last one is spent, a few rounds at most.
+    const int s_Max = m_World.IsTarget(p_Id) ? m_Config.targetKillRetryMax : m_Config.killRetryMax;
+
+    if (const auto s_It = m_KillApplied.find(p_Id); s_It != m_KillApplied.end() && s_It->second.tries >= s_Max) {
+        if (++m_CheckRounds[p_Id] > m_Config.checkKillRounds)
+            return;
+
+        m_KillApplied.erase(s_It);
+    }
+
+    Log(LogLevel::Info, "npc", "%016llx is dead in the game that runs it and alive here (sync check): killed here again",
+        static_cast<unsigned long long>(p_Id));
+
+    if (m_Role == SessionRole::Client)
+        m_HostDead.insert(p_Id); // and tried again from UpdateNpcsClient while it stays alive
+
+    ApplyPartnerKill(p_Id, true, p_Now);
+}
+
+void Session::RetryPartnerKnockOut(const NpcState& p_Npc, double p_Now) {
+    const auto s_It = m_KoApplied.find(p_Npc.id);
+
+    if (s_It == m_KoApplied.end())
+        return;
+
+    // Down here now (or dead): done.
+    if (!p_Npc.Alive() || KnockedOut(p_Npc)) {
+        m_KoApplied.erase(s_It);
+        return;
+    }
+
+    KillTry& s_Try = s_It->second;
+    const double s_Interval = std::min(m_Config.killRetryInterval, m_Config.killRetryFirst * static_cast<double>(1 << std::min(s_Try.tries - 1, 8)));
+
+    if (s_Try.tries >= m_Config.killRetryMax || p_Now - s_Try.at < s_Interval)
+        return;
+
+    Log(LogLevel::Info, "npc", "%016llx still stands here %.1f s after the partner's knock-out was applied: knocked out again (try %d of %d)",
+        static_cast<unsigned long long>(p_Npc.id), p_Now - s_Try.at, s_Try.tries + 1, m_Config.killRetryMax);
+    s_Try.at = p_Now;
+    ++s_Try.tries;
+    m_World.KnockOutNpc(p_Npc.id);
+}
+
+void Session::ApplyPartnerKill(uint64_t p_Id, bool p_AliveHere, double p_Now) {
+    if (!p_AliveHere)
+        return;
+
+    auto [s_It, s_First] = m_KillApplied.try_emplace(p_Id);
+    KillTry& s_Try = s_It->second;
+
+    const int s_Max = m_World.IsTarget(p_Id) ? m_Config.targetKillRetryMax : m_Config.killRetryMax;
+
+    if (!s_First) {
+        // Soon at first (0.25 s, 0.5 s, 1 s), then every killRetryInterval: a scene that refuses
+        // a kill often lets it go a moment later.
+        const double s_Interval = std::min(m_Config.killRetryInterval, m_Config.killRetryFirst * static_cast<double>(1 << std::min(s_Try.tries - 1, 8)));
+
+        if (s_Try.tries >= s_Max || p_Now - s_Try.at < s_Interval)
+            return;
+
+        Log(LogLevel::Info, "npc", "%016llx is still alive here %.1f s after the partner's kill was applied: killing it again (try %d of %d)",
+            static_cast<unsigned long long>(p_Id), p_Now - s_Try.at, s_Try.tries + 1, s_Max);
+    }
+
+    s_Try.at = p_Now;
+    ++s_Try.tries;
+    m_World.KillNpc(p_Id);
+
+    if (s_Try.tries >= s_Max && !s_First)
+        Log(LogLevel::Warn, "npc", "%016llx: the partner's kill was tried %d times here and didn't take; giving up",
+            static_cast<unsigned long long>(p_Id), s_Try.tries);
 }
 
 void Session::UpdateNpcsHost(double p_Now) {
     if (!IsSynced())
         return;
 
+    if (m_RetellDue) {
+        m_RetellDue = false;
+        RetellOwnDowns();
+    }
+
     for (const auto& s_Npc : Npcs()) {
+        RetryPartnerKnockOut(s_Npc, m_TickNow);
+
         const bool s_Alive = s_Npc.Alive();
         // Alive until a death is told (or settled as not ours to tell); one dead at first sight too.
         auto [s_It, s_Inserted] = m_HostNpcAlive.try_emplace(s_Npc.id, true);
@@ -1398,19 +1858,29 @@ void Session::UpdateNpcsHost(double p_Now) {
         if (s_Alive) {
             s_It->second = true;
             m_DeadSince.erase(s_Npc.id);
+
+            // The client killed it and our game didn't take that yet: again.
+            if (m_KillApplied.count(s_Npc.id))
+                ApplyPartnerKill(s_Npc.id, true, p_Now);
         }
         else if (s_It->second) {
             bool s_Decided = false;
 
             if (MayTellDeath(s_Npc.id, s_Inserted, p_Now, NpcOwner_Host, s_Decided))
+            {
                 m_Conn->SendReliable(MsgType::NpcDied, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+                m_MyDeathsTold.insert(s_Npc.id);
+            }
 
             if (s_Decided)
                 s_It->second = false;
         }
 
         if (KnockedOut(s_Npc) && m_KnownDown.insert(s_Npc.id).second)
+        {
             m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+            m_MyDownsTold.insert(s_Npc.id);
+        }
     }
 }
 
@@ -1418,15 +1888,21 @@ void Session::UpdateNpcsClient(float p_Dt) {
     if (!IsSynced())
         return;
 
+    if (m_RetellDue) {
+        m_RetellDue = false;
+        RetellOwnDowns();
+    }
+
     (void)p_Dt;
 
     for (const auto& s_Npc : Npcs()) {
+        RetryPartnerKnockOut(s_Npc, m_TickNow);
+
         const bool s_Alive = s_Npc.Alive();
         const bool s_HostDead = m_HostDead.count(s_Npc.id) != 0;
 
         if (s_HostDead) {
-            if (s_Alive && m_KillApplied.insert(s_Npc.id).second)
-                m_World.KillNpc(s_Npc.id);
+            ApplyPartnerKill(s_Npc.id, s_Alive, m_TickNow);
         }
         else {
             const auto s_Prev = m_ClientNpcAlive.find(s_Npc.id);
@@ -1437,7 +1913,10 @@ void Session::UpdateNpcsClient(float p_Dt) {
                 bool s_Decided = false;
 
                 if (MayTellDeath(s_Npc.id, false, m_TickNow, NpcOwner_Client, s_Decided) && m_KillRequested.insert(s_Npc.id).second)
+                {
                     m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+                    m_MyDeathsTold.insert(s_Npc.id);
+                }
 
                 if (!s_Decided)
                     continue; // still alive to us until settled
@@ -1450,7 +1929,10 @@ void Session::UpdateNpcsClient(float p_Dt) {
         m_ClientNpcAlive[s_Npc.id] = s_Alive;
 
         if (KnockedOut(s_Npc) && m_KnownDown.insert(s_Npc.id).second)
+        {
             m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+            m_MyDownsTold.insert(s_Npc.id);
+        }
     }
 }
 
@@ -1600,6 +2082,7 @@ void Session::ReleasePuppets() {
     m_UnfollowCount.clear();
     m_NpcOwner.clear();
     m_OwnerChangedAt.clear();
+    m_NextOwnerRefresh = 0.0;
     m_ClientChasedUntil.clear();
     m_ClaimedUntil.clear();
     m_ClaimToldUntil.clear();
@@ -1707,6 +2190,23 @@ void Session::UpdateSharedNpcs(double p_Now) {
             }
 
             SetOwners(s_Changes);
+
+            // The whole list now and then: the client keeps only what differs from its own.
+            if (p_Now >= m_NextOwnerRefresh) {
+                m_NextOwnerRefresh = p_Now + m_Config.ownerRefreshInterval;
+                std::vector<NpcOwnership> s_All;
+                s_All.reserve(s_Npcs.size());
+
+                for (const auto& s_Npc : s_Npcs)
+                    s_All.push_back({ s_Npc.id, OwnerOf(s_Npc.id) });
+
+                for (size_t i = 0; i < s_All.size(); i += kMaxOwnershipsPerMsg) {
+                    MsgNpcOwners s_Msg;
+                    s_Msg.epoch = m_Epoch;
+                    s_Msg.owners.assign(s_All.begin() + i, s_All.begin() + std::min(s_All.size(), i + kMaxOwnershipsPerMsg));
+                    m_Conn->SendReliable(MsgType::NpcOwners, Encode(s_Msg));
+                }
+            }
         }
         else
             ReconcilePuppets(); // NPCs that appeared or died since
@@ -2022,6 +2522,8 @@ void Session::FinishNpcCheck(double p_Now) {
     };
     std::vector<Off> s_Worst;
     std::unordered_set<uint64_t> s_Seen;
+    const std::unordered_map<uint64_t, int> s_PrevDownSeen = std::move(m_CheckDownSeen);
+    std::unordered_map<uint64_t, int> s_DownSeen;
 
     for (const auto& s_Theirs : m_CheckIn.npcs) {
         s_Seen.insert(s_Theirs.id);
@@ -2035,6 +2537,30 @@ void Session::FinishNpcCheck(double p_Now) {
         const NpcState& s_Mine = *s_It->second;
         const bool s_TheirsUp = (s_Theirs.flags & NpcCheck_Alive) && !(s_Theirs.flags & NpcCheck_Pacified);
         const bool s_MineUp = s_Mine.Alive() && !KnockedOut(s_Mine);
+
+        // Dead or knocked out in the game that runs it (or already told us so), and not as far down
+        // here: a death or knock-out that didn't take here, or never came. Put down again after two
+        // checks running (see checkKillRounds). Dead there and knocked out here counts too: a body
+        // knocked out here that is dead there (they killed it) is no help to anyone.
+        {
+            const bool s_TheirsDead = !(s_Theirs.flags & NpcCheck_Alive);
+            const bool s_TheirsKo = !s_TheirsDead && (s_Theirs.flags & NpcCheck_Pacified);
+            const bool s_NeedKill = s_TheirsDead && s_Mine.Alive();
+            const bool s_NeedKo = s_TheirsKo && s_MineUp;
+            const bool s_TheyRun = (s_Theirs.flags & NpcCheck_SenderRuns) && OwnerOf(s_Theirs.id) != MyOwner();
+            const bool s_Told = s_NeedKill ? (m_KillApplied.count(s_Theirs.id) || m_HostDead.count(s_Theirs.id)) :
+                s_NeedKo && m_KnownDown.count(s_Theirs.id) != 0;
+
+            if ((s_NeedKill || s_NeedKo) && (s_TheyRun || s_Told)) {
+                const int s_Seen = (s_PrevDownSeen.count(s_Theirs.id) ? s_PrevDownSeen.at(s_Theirs.id) : 0) + 1;
+                s_DownSeen[s_Theirs.id] = s_Seen;
+
+                if (s_Seen >= 2) {
+                    s_DownSeen[s_Theirs.id] = 0;
+                    PutDownForCheck(s_Theirs.id, s_NeedKo, p_Now);
+                }
+            }
+        }
 
         if (s_TheirsUp != s_MineUp) {
             ++r.lifeDiffers;
@@ -2061,13 +2587,16 @@ void Session::FinishNpcCheck(double p_Now) {
             s_Why = "a body";
         else if (s_Theirs.flags & NpcCheck_SenderRuns)
             s_Why = std::string("partner runs it; here ") +
-                (m_Puppeted.count(s_Theirs.id) ? "a puppet" : Streaming(s_Theirs.id) ? "positions arriving, not a puppet yet" :
+                (m_Puppeted.count(s_Theirs.id) ? "a puppet" : Unfollowing(s_Theirs.id) ? "let go: it didn't stay where it was put, our AI runs it a while" :
+                Streaming(s_Theirs.id) ? "positions arriving, not a puppet yet" :
                                                     InContact(s_Theirs.id) ? "our 47 is on it" : "no positions, our AI runs it");
         else
             s_Why = std::string("we run it; there ") + ((s_Theirs.flags & NpcCheck_Puppet) ? "a puppet" : "not a puppet, their AI runs it");
 
         s_Worst.push_back({ s_D, s_Theirs.id, s_Why });
     }
+
+    m_CheckDownSeen = std::move(s_DownSeen);
 
     for (const auto& [s_Id, s_Npc] : s_Ours)
         r.onlyOurs += s_Seen.count(s_Id) ? 0 : 1;
