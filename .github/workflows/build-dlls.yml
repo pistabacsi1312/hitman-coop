@@ -20,16 +20,16 @@ jobs:
       - name: Build for the current game (ZHMModSDK 4.2.1)
         shell: pwsh
         run: |
-          cmake -S . -B _build -G "Visual Studio 17 2022" -A x64 -DZHMMODSDK_DEVPKG_DIR="$PWD/_deps/devpkg"
+          cmake -S . -B _build -G "Visual Studio 17 2022" -A x64 "-DZHMMODSDK_DEVPKG_DIR=$PWD/_deps/devpkg"
           cmake --build _build --config RelWithDebInfo
           cmake --install _build --config RelWithDebInfo --prefix _build/install
 
+      # Only the DLL is built here, so it is picked up where it was built (no install step).
       - name: Build for game 3.280 (ZHMModSDK 4.1.1)
         shell: pwsh
         run: |
-          cmake -S . -B _build-3280 -G "Visual Studio 17 2022" -A x64 "-DCOOP_SDK=4.1.1" -DZHMMODSDK_DEVPKG_DIR="$PWD/_deps/old-4.1.1/devpkg"
+          cmake -S . -B _build-3280 -G "Visual Studio 17 2022" -A x64 "-DCOOP_SDK=4.1.1" "-DZHMMODSDK_DEVPKG_DIR=$PWD/_deps/old-4.1.1/devpkg"
           cmake --build _build-3280 --config RelWithDebInfo --target HitmanCoop
-          cmake --install _build-3280 --config RelWithDebInfo --prefix _build-3280/install
 
       - name: Core tests (no game needed)
         continue-on-error: true
@@ -44,7 +44,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force out/files/mods, out/files-3.280/mods | Out-Null
           Copy-Item _build/install/mods/HitmanCoop.dll out/files/mods/
-          Copy-Item _build-3280/install/mods/HitmanCoop.dll out/files-3.280/mods/
+          Copy-Item _build-3280/plugin/RelWithDebInfo/HitmanCoop.dll out/files-3.280/mods/
 
       - uses: actions/upload-artifact@v4
         with:
