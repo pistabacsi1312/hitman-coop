@@ -39,12 +39,18 @@ jobs:
           cmake --build core/build --config Release --target coop_tests
           core/build/Release/coop_tests.exe
 
-      - name: Gather the DLLs
+      - name: Gather the DLLs and their .sym files
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out/files/mods, out/files-3.280/mods | Out-Null
-          Copy-Item _build/install/mods/HitmanCoop.dll out/files/mods/
+          Copy-Item _build/plugin/RelWithDebInfo/HitmanCoop.dll out/files/mods/
           Copy-Item _build-3280/plugin/RelWithDebInfo/HitmanCoop.dll out/files-3.280/mods/
+          # The mod's function table beside each DLL (as the release packaging makes it): crash
+          # reports then name the mod's own functions.
+          python -I tools/symbolize.py _build/plugin/RelWithDebInfo/HitmanCoop.dll _build/plugin/RelWithDebInfo/HitmanCoop.pdb --export out/files/mods/HitmanCoop.sym
+          if ($LASTEXITCODE -ne 0) { throw "Could not write HitmanCoop.sym (current game)" }
+          python -I tools/symbolize.py _build-3280/plugin/RelWithDebInfo/HitmanCoop.dll _build-3280/plugin/RelWithDebInfo/HitmanCoop.pdb --export out/files-3.280/mods/HitmanCoop.sym
+          if ($LASTEXITCODE -ne 0) { throw "Could not write HitmanCoop.sym (game 3.280)" }
 
       - uses: actions/upload-artifact@v4
         with:
