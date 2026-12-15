@@ -73,6 +73,15 @@ public:
     const Endpoint& Remote() const { return m_Remote; }
     double LastReceiveTime() const { return m_LastReceiveTime; }
     bool HasReceived() const { return m_HasRemoteSeq; }
+    // The joining side: the first packet taken must answer ours (ack one of the packets this
+    // connection sent), or carry no ack at all (a refusal from a connection made just for it).
+    // Over Steam both ends keep one address, and the host's answers to an earlier try of ours
+    // reached this one: it took them for its own, and nothing the host sent from then on counted.
+    void RequireAnswer() { m_RequireAnswer = true; }
+    // The newest packet number the partner sent on this connection (when HasReceived).
+    uint16_t RemoteSeq() const { return m_RemoteSeq; }
+    // A packet's own number, read from its header (false: not a packet).
+    static bool PacketSeq(const uint8_t* p_Data, size_t p_Size, uint16_t& p_Seq);
     // The number the next packet sent will carry (see Session::SendReconnectKick).
     uint16_t NextLocalSeq() const { return m_LocalSeq; }
     // A reliable message was delivered in order: the other end started this connection with us
@@ -121,6 +130,7 @@ private:
     std::array<SentPacket, 1024> m_SentPackets {};
 
     bool m_HasRemoteSeq = false;
+    bool m_RequireAnswer = false;
     uint16_t m_RemoteSeq = 0;
     uint32_t m_RecvBits = 0;
     bool m_AckDirty = false;

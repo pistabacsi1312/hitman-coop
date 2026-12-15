@@ -1,6 +1,8 @@
 #include "WorldScript.h"
 #include "BlackBox.h"
 
+#include "coop/PinFilter.h"
+
 #include <Windows.h>
 
 #include <atomic>
@@ -25,33 +27,14 @@ std::atomic<bool> g_HeroValid { false };
 
 std::mutex g_FiredMutex;
 std::vector<WorldScript::Fired> g_Fired;
-// Told only once it stays single: a pin that fires again within a moment is the script's own
-// state (the level's "use" prompts repeat one every frame or so), never a player's doing.
-struct Candidate {
-    WorldScript::Fired fired;
-    uint64_t due;
-};
-std::vector<Candidate> g_Pending;
-struct PinSeen {
-    uint64_t last = 0;
-    uint32_t count = 0;
-    bool repeating = false;
-};
-std::unordered_map<uint64_t, PinSeen> g_PinSeen; // (key, pin) -> when last, and whether it repeats
-std::atomic<uint32_t> g_Repeating { 0 };
-// (key, pin) -> tick count until which it isn't told: just told (a hold fires it again), or just
-// applied for the partner.
-std::unordered_map<uint64_t, uint64_t> g_Quiet;
+// Which pins fired were our player's doing (see coop::PinFilter), under g_FiredMutex.
+coop::PinFilter g_PinFilter;
 
 thread_local int t_Replaying = 0;
 std::atomic<uint32_t> g_Seen { 0 }, g_Told { 0 }, g_Applied { 0 }, g_Unknown { 0 }, g_Far { 0 }, g_WithData { 0 };
 
 size_t Slot(void* p_Object) {
     return static_cast<size_t>((reinterpret_cast<uintptr_t>(p_Object) >> 4) * 0x9E3779B97F4A7C15ull >> 48);
-}
-
-uint64_t QuietKey(uint64_t p_Key, uint32_t p_Pin) {
-    return p_Key * 0x9E3779B97F4A7C15ull ^ p_Pin;
 }
 
 uint32_t Crc32(const char* p_Text) {
@@ -122,9 +105,7 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
     g_Any = !g_ByObject.empty();
     std::lock_guard s_FiredLock(g_FiredMutex);
     g_Fired.clear();
-    g_Quiet.clear();
-    g_Pending.clear();
-    g_PinSeen.clear();
+    g_PinFilter.Clear();
 }
 
 void WorldScript::Clear() {
@@ -192,27 +173,6 @@ void WorldScript::OnOutputPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, 
         return;
 
     const uint64_t s_Now = GetTickCount64();
-    const uint64_t s_Key = QuietKey(s_Entry.key, p_Pin);
-    bool s_Repeating = false, s_Note = true;
-    {
-        std::lock_guard s_Lock(g_FiredMutex);
-        PinSeen& s_Seen = g_PinSeen[s_Key];
-
-        if (s_Seen.count && s_Now - s_Seen.last < 1500 && !s_Seen.repeating) {
-            s_Seen.repeating = true;
-            g_Repeating.fetch_add(1, std::memory_order_relaxed);
-            // The one waiting to be told was the start of the repeats: not told.
-            std::erase_if(g_Pending, [&](const Candidate& p_Candidate) {
-                return p_Candidate.fired.key == s_Entry.key && p_Candidate.fired.pin == p_Pin;
-            });
-        }
-
-        s_Repeating = s_Seen.repeating;
-        // A repeating pin is noted three times, not thousands (the flight recorder would be full of it).
-        s_Note = ++s_Seen.count <= 3;
-        s_Seen.last = s_Now;
-    }
-
     float s_Distance = -1.f;
 
     if (s_Entry.hasPos && g_HeroValid.load(std::memory_order_relaxed)) {
@@ -221,33 +181,35 @@ void WorldScript::OnOutputPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, 
         s_Distance = std::sqrt(s_X * s_X + s_Y * s_Y + s_Z * s_Z);
     }
 
+    // Ours to tell (once it stays single), or the script's own (see coop::PinFilter).
+    bool s_Note = true;
+    coop::PinVerdict s_Verdict;
+    {
+        std::lock_guard s_Lock(g_FiredMutex);
+        s_Verdict = g_PinFilter.Fired({ s_Entry.key, p_Pin, static_cast<int>(p_Kind), p_Bits }, s_Now, s_Entry.shared,
+            g_Shared.load(std::memory_order_relaxed), p_Kind != Value_Other, s_Distance, s_Note);
+    }
+
     const char* s_Why = "will be told to the partner if it stays single";
 
-    if (!s_Entry.shared)
-        s_Why = "not a kind that is shared";
-    else if (!g_Shared.load(std::memory_order_relaxed))
-        s_Why = "sharing is switched off";
-    else if (p_Kind == Value_Other) {
-        s_Why = "carries a value that can't be sent: not shared";
-        g_WithData.fetch_add(1, std::memory_order_relaxed);
-    }
-    else if (s_Repeating) {
-        s_Why = "repeats: the script's own state, not shared";
-    }
-    else if (s_Distance < 0.f || s_Distance > 4.f) {
-        // No place to tell, or our 47 is nowhere near: the script did this, as it does in the
-        // partner's game too.
-        s_Why = s_Distance < 0.f ? "no place to tell whose it is: not shared" : "our 47 isn't at it: the script's own";
-        g_Far.fetch_add(1, std::memory_order_relaxed);
-    }
-    else {
-        std::lock_guard s_Lock(g_FiredMutex);
-        uint64_t& s_Until = g_Quiet[s_Key];
-
-        if (s_Now < s_Until)
-            s_Why = "just told or just applied: not again";
-        else if (g_Pending.size() < 64)
-            g_Pending.push_back({ { s_Entry.key, p_Pin, p_Kind, p_Bits }, s_Now + 800 });
+    switch (s_Verdict) {
+        case coop::PinVerdict::NotSharedKind: s_Why = "not a kind that is shared"; break;
+        case coop::PinVerdict::SharingOff: s_Why = "sharing is switched off"; break;
+        case coop::PinVerdict::ValueCantSend:
+            s_Why = "carries a value that can't be sent: not shared";
+            g_WithData.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case coop::PinVerdict::Repeats: s_Why = "repeats: the script's own state, not shared"; break;
+        case coop::PinVerdict::NoPlace:
+            s_Why = "no place to tell whose it is: not shared";
+            g_Far.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case coop::PinVerdict::NotAtIt:
+            s_Why = "our 47 isn't at it: the script's own";
+            g_Far.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case coop::PinVerdict::JustDone: s_Why = "just told or just applied: not again"; break;
+        case coop::PinVerdict::Candidate: break;
     }
 
     if (s_Note)
@@ -261,16 +223,12 @@ bool WorldScript::Take(std::vector<Fired>& p_Out) {
     const uint64_t s_Now = GetTickCount64();
 
     // Candidates that stayed single are told now.
-    for (auto s_It = g_Pending.begin(); s_It != g_Pending.end();) {
-        if (s_Now < s_It->due) {
-            ++s_It;
-            continue;
-        }
+    std::vector<coop::PinFire> s_Due;
+    g_PinFilter.Due(s_Now, s_Due);
 
-        g_Quiet[QuietKey(s_It->fired.key, s_It->fired.pin)] = s_Now + 400;
-        g_Fired.push_back(s_It->fired);
+    for (const auto& s_Fire : s_Due) {
+        g_Fired.push_back({ s_Fire.key, s_Fire.pin, s_Fire.kind, s_Fire.bits });
         g_Told.fetch_add(1, std::memory_order_relaxed);
-        s_It = g_Pending.erase(s_It);
     }
 
     if (g_Fired.empty())
@@ -304,7 +262,7 @@ void* WorldScript::BeginReplay(uint64_t p_Key, uint32_t p_Pin, std::string& p_Na
         // Ours for a moment: if this game's script fires the same pin again by itself, it isn't
         // told back to the partner who started it.
         std::lock_guard s_Lock(g_FiredMutex);
-        g_Quiet[QuietKey(p_Key, p_Pin)] = GetTickCount64() + 3000;
+        g_PinFilter.Applied(p_Key, p_Pin, GetTickCount64());
     }
 
     g_Applied.fetch_add(1, std::memory_order_relaxed);
@@ -333,7 +291,10 @@ WorldScript::Counts WorldScript::Stats() {
     s_Counts.unknown = g_Unknown;
     s_Counts.scripted = g_Far;
     s_Counts.withData = g_WithData;
-    s_Counts.repeating = g_Repeating;
+    {
+        std::lock_guard s_Lock(g_FiredMutex);
+        s_Counts.repeating = g_PinFilter.Repeating();
+    }
     return s_Counts;
 }
 

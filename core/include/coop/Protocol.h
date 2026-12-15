@@ -164,6 +164,10 @@ struct MsgNpcClaim {
     // How long the claim is for, in tenths of a second (a hit: 3 s; an NPC looking into a noise
     // its game heard: the length of an investigation).
     uint16_t tenths = 30;
+    // The NPC can see the client's 47 (see SessionConfig::sightRange), nothing more: the host keeps
+    // it if it sees the host's 47 too and the host is nearer. Sent as one more byte, only when set
+    // (a claim without it reads as before).
+    bool bySight = false;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -171,6 +175,9 @@ struct MsgNpcClaim {
 
 struct MsgSceneReady {
     uint32_t epoch = 0;
+    // Back in the mission after a moment out of it (a loading hitch): whatever the host told
+    // meanwhile was dropped on arrival, so it tells it again. One more byte, sent only when set.
+    bool again = false;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -267,6 +274,9 @@ enum ItemFlags : uint8_t {
     // At rest: an item that stopped moving, or a body that came to lie still in the game it fell
     // in. The receiver holds its copy there a while against its own physics.
     ItemFlag_Rest = 1 << 6,
+    // Told again (after a rejoin or a hitch), not news: a body's receiver whose own 47 moved it
+    // lately keeps its own (that word is on its way, and newer).
+    ItemFlag_Again = 1 << 7,
 };
 
 // An item from the scene (same entity id on both machines) that a player took, or put back into

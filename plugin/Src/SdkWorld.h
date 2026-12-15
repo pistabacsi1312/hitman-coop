@@ -7,6 +7,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "coop/BodyTracker.h"
+#include "coop/HeldItems.h"
 #include "coop/Session.h"
 
 #include "Log.h"
@@ -91,7 +93,10 @@ public:
     size_t m_PeerAlertCount = 0; // NPCs kept alert for the partner (test channel)
     void Notify(const std::string& p_Text) override;
     void KnockOutNpc(uint64_t p_Id) override;
-    void ResendBodies() override { m_ResendBodies = true; }
+    void ResendBodies(bool p_OwnOnly) override {
+        m_ResendBodies = true;
+        m_ResendOwnOnly = p_OwnOnly;
+    }
     bool IsTarget(uint64_t p_Id) const override;
     void OnPeerChat(const std::string& p_Text, bool p_Quick) override;
     void OnPeerMark(uint64_t p_Id, const coop::Vec3& p_Pos, uint8_t p_Kind) override;
@@ -311,28 +316,23 @@ public:
     // there (see MovedBody); put away by them, ours is hidden. A ragdoll set somewhere goes back to
     // where it lay (its matrix set once, every frame, or with the ragdoll off and on again in the
     // same frame: Paris, 3.280.0), so it is moved with its ragdoll off.
-    struct Body {
-        coop::Vec3 agreed;
-        coop::Vec3 last;
-        double stillSince = 0.0;
-        double downAt = 0.0;
-        bool hidden = false;
-        bool gone = false;
+    // Where each body lies and what was told of it (see coop::BodyRecord, coop::ScanBody), and what
+    // it wears.
+    struct Body : coop::BodyRecord {
         // What it wears: 47 taking its clothes changes it (the partner is told, see BodyOutfit).
         bool outfitKnown = false;
         const void* kit = nullptr;
         int32_t charset = -1;
         int32_t variation = -1;
         bool unseen = false; // the AI "unseen" switch pointed at it (see ApplyPeerBody)
-        bool peerHidden = false; // put away in the partner's game: no drag, no knock-out icon here
-        bool handled = false;    // dragged or dumped by our 47 since last told (only that is told)
         // Still in its clothes (ZActor's m_bHasClothOutfit), watched on every scan: however the
         // game strips a body, this goes off, and the partner is told.
         bool clothKnown = false;
         bool cloth = true;
-        bool restTold = false; // where it came to lie, told once (it fell in our game: ours is the one that counts)
     };
     std::unordered_map<uint64_t, Body> m_Bodies;
+    // The partner's word on a body that was in our 47's hands, applied once our 47 lets go of it.
+    std::unordered_map<uint64_t, coop::ItemChange> m_PeerBodiesHeld;
     // Bodies we put down for the partner (their kill or knock-out, shown here): where theirs
     // lies is where ours should.
     std::unordered_set<uint64_t> m_DownForPartner;
@@ -415,6 +415,7 @@ public:
     void CollectBodyChanges(std::vector<coop::ItemChange>& p_Out);
     // Every body told again with the next collection (see ResendBodies).
     bool m_ResendBodies = false;
+    bool m_ResendOwnOnly = false;
     // How often each NPC was killed here for the partner (see KillNpc): each try a different way.
     std::unordered_map<uint64_t, int> m_KillTries;
     void ResendAllBodies(std::vector<coop::ItemChange>& p_Out);
@@ -440,23 +441,30 @@ public:
     // What the partner's 47 has in hand, in the stand-in's: a copy of it made here (by repository id)
     // and given to the stand-in the way the game gives NPCs their items, in its right hand.
     void SetPartnerHeldItem(const std::string& p_RepositoryId);
+    // The running game's version (see DestroyWorldItem: game 3.300 needs its own item destroy).
+    static void SetGameVersion(const std::string& p_Version);
     // What our own 47 has in hand: its repository id, empty if nothing.
     std::string LocalHeldItem() const;
     std::string HeldItemsTest() const;
     std::string StandInItemTest(const std::string& p_Arg);
     // An item made for the stand-in to carry: in its right hand, or on its back.
-    struct StandInSlot {
-        std::string wanted;
-        std::string shown; // what it carries, or was asked for (ticket pending)
+    // What a slot shows and why (see coop::HeldSlot, coop::PlanHeldSlot), and the game's side of it.
+    struct StandInSlot : coop::HeldSlot {
         TEntityRef<IItem> item;
         uint32_t ticket = 0;
-        double askedAt = -1.0;
-        double failedAt = -100.0;
-        std::string failedFor;
         int attach = 0; // EAttachLocation
         bool weapon = false;
-        bool arrived = false; // made and put in its pending entry, waiting for the attach
     };
+    static StandInSlot BackSlot() {
+        StandInSlot s_Slot;
+        s_Slot.attach = 3;
+        return s_Slot;
+    }
+    // Shows or hides what the stand-in holds (its pickup stays off).
+    void ShowStandInItem(StandInSlot& p_Slot, bool p_Shown);
+    // An item of this kind (EAnimSetType) this game has made already, to stand in for one it
+    // can't make: empty if none.
+    std::string LoadedItemOfKind(int p_Kind, const std::string& p_Not) const;
     // Every ticket we asked the game for (the stand-in's pending list may hold the game's own too).
     std::unordered_set<uint32_t> m_StandInTickets;
     // Drops our pending entries whose ticket no slot waits for any more (given up, or answered late).
@@ -464,7 +472,7 @@ public:
     // The game's attach of everything pending, once every pending entry has its item.
     void FinalizeStandInPending();
     StandInSlot m_HandSlot;
-    StandInSlot m_BackSlot { .attach = 3 }; // eALBack
+    StandInSlot m_BackSlot = BackSlot(); // eALBack
     // Where each puppet was last put (see SetNpcTransform), for the pose hook's world pins.
     struct NpcPin {
         void* animator = nullptr;
@@ -536,6 +544,8 @@ public:
     // just knocked out. IsPacified() doesn't say so.
     void NotePacified(const std::string& p_EventJson, bool p_Pacified);
     bool KilledHere(uint64_t p_Id) const override;
+    // Nothing solid between, by the game's collision (glass doesn't block): an NPC's sight.
+    bool LineOfSight(const coop::Vec3& p_From, const coop::Vec3& p_To) const override;
     // The game's Kill events of the last seconds, by the victim's name (the event has no id).
     std::unordered_map<std::string, double> m_KillEventsByName;
     // Test channel: every bone of the stand-in gets an identity rotation, to see the override.

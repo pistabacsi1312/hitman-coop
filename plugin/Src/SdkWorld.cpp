@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <malloc.h>
 #include <sstream>
@@ -67,6 +68,42 @@ std::unordered_set<const void*> g_Pacified;
 // Knocked out NPCs the partner killed: the game won't kill one twice, so they are dead by the mod's
 // word (reported dead, their AI kept off so they never wake up).
 std::unordered_set<const void*> g_KilledDown;
+
+// The game's own item destroy. The mod loader (ZHMModSDK 4.2.1) finds it by a code pattern made
+// for game 3.290, which game 3.300.1 changed: there the loader's find is none or another function,
+// and items the mod made and destroyed stayed (the stand-in's gun hung in the air at every holster,
+// one more each time). On 3.300 it is found here by the pattern the loader's next version uses for
+// 3.300.1 (its commit d5aa017, 11 Dec 2026), the first match in the game's code as the loader takes
+// it; the loader's own is used on every other game version, or if this one isn't there.
+using DestroyItemFn = void (*)(ZWorldInventory*, TEntityRef<IItemBase>);
+DestroyItemFn g_DestroyItem = nullptr;
+bool g_DestroyLooked = false;
+bool g_Game3300 = false;
+
+void DestroyWorldItem(TEntityRef<IItemBase> p_Item) {
+    if (!Globals::WorldInventory || !p_Item.m_entityRef)
+        return;
+
+    if (g_Game3300 && !g_DestroyLooked) {
+        g_DestroyLooked = true;
+        const std::vector<uintptr_t> s_Found = CrashGuards::FindAll("48 8B C4 41 54 48 83 EC ?? 48 89 58 18");
+        g_DestroyItem = s_Found.empty() ? nullptr : reinterpret_cast<DestroyItemFn>(s_Found.front());
+        CoopLog::Fmt(g_DestroyItem ? coop::LogLevel::Info : coop::LogLevel::Warn, "engine", "item destroy (game 3.300): %s (%zu matches of its pattern; the mod loader's %s)",
+            g_DestroyItem ? "found by its 3.300.1 pattern" : "not found by its 3.300.1 pattern, the mod loader's used", s_Found.size(),
+            Functions::ZWorldInventory_DestroyItem->Exists() ? "found something" : "found nothing");
+    }
+
+    if (g_DestroyItem) {
+        g_DestroyItem(Globals::WorldInventory, p_Item);
+        return;
+    }
+
+    Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
+}
+}
+
+void SdkWorld::SetGameVersion(const std::string& p_Version) {
+    g_Game3300 = p_Version.rfind("3.300.", 0) == 0;
 }
 
 static constexpr size_t c_MaxToasts = 6;
@@ -153,8 +190,12 @@ void SdkWorld::OnSceneCleared() {
         const std::string s_Hand = m_HandSlot.wanted, s_Back = m_BackSlot.wanted;
         const int s_HandAttach = m_HandSlot.attach;
         const bool s_HandWeapon = m_HandSlot.weapon;
-        m_HandSlot = { .wanted = s_Hand, .attach = s_HandAttach, .weapon = s_HandWeapon };
-        m_BackSlot = { .wanted = s_Back, .attach = 3 };
+        m_HandSlot = {};
+        m_HandSlot.wanted = s_Hand;
+        m_HandSlot.attach = s_HandAttach;
+        m_HandSlot.weapon = s_HandWeapon;
+        m_BackSlot = BackSlot();
+        m_BackSlot.wanted = s_Back;
     }
     m_BackItem.clear();
     m_BackItemSent.clear();
@@ -212,6 +253,7 @@ void SdkWorld::OnSceneCleared() {
     m_PinnedItems.clear();
     m_PeerHeldItems.clear();
     m_Bodies.clear();
+    m_PeerBodiesHeld.clear();
     m_MovedBodies.clear();
     m_DownForPartner.clear();
     m_ResendBodies = false;
@@ -1377,9 +1419,13 @@ void SdkWorld::PickLocalVictim() {
 
             const float s_Distance = coop::Distance(ToTransform(s_Spatial->GetObjectToWorldMatrix()).pos, s_Local.pos);
             const bool s_Down = ActorDown(s_Actor);
+            // Dragged or dumped by our 47: the game's flags, or seen moving along beside our 47
+            // (see CollectBodyChanges: drags that never reached the partner).
+            const auto s_BodyIt = s_Down ? m_Bodies.find(s_Id) : m_Bodies.end();
+            const bool s_DragSeen = s_BodyIt != m_Bodies.end() && m_Now - s_BodyIt->second.dragSeenAt < 0.5;
             float s_Score;
 
-            if (s_Actor->m_bIsBeingDragged && s_Distance < 3.f)
+            if ((s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped || s_DragSeen) && s_Distance < 4.f)
                 s_Score = s_Distance - 10.f;
             // (No time yet on the frame it goes down: it was dropped right there, released standing
             // to the partner, whose copy then got up again.)
@@ -2115,6 +2161,38 @@ bool SdkWorld::PacifyForPartner(ZActor* p_Actor) {
 bool SdkWorld::IsTarget(uint64_t p_Id) const {
     const auto s_Actor = m_NpcsById.find(p_Id);
     return s_Actor != m_NpcsById.end() && s_Actor->second && s_Actor->second->m_bContractTarget;
+}
+
+bool SdkWorld::LineOfSight(const coop::Vec3& p_From, const coop::Vec3& p_To) const {
+    if (!m_InScene || !Globals::CollisionManager || !*Globals::CollisionManager)
+        return true;
+
+    const coop::Vec3 s_Ray = p_To - p_From;
+    const float s_Length = coop::Length(s_Ray);
+
+    if (s_Length < 1.f)
+        return true;
+
+    // From a little in front of its eyes (not its own head) to the target: a hit within the last
+    // 0.8 m is the target's own body (our 47), not a wall.
+    const coop::Vec3 s_Dir = s_Ray * (1.f / s_Length);
+    const coop::Vec3 s_Start = p_From + s_Dir * 0.4f;
+    ZRayQueryInput s_Input {
+        .m_vFrom = float4(s_Start.x, s_Start.y, s_Start.z, 1.f),
+        .m_vTo = float4(p_To.x, p_To.y, p_To.z, 1.f),
+    };
+    s_Input.m_bIgnoreTransparentMaterials = true;
+    ZRayQueryOutput s_Output {};
+
+    if (!(*Globals::CollisionManager)->RayCastClosestHit(s_Input, &s_Output) || !s_Output.m_bHasHit)
+        return true;
+
+    const coop::Vec3 s_Hit { s_Output.m_vPosition.x, s_Output.m_vPosition.y, s_Output.m_vPosition.z };
+
+    if (!std::isfinite(s_Hit.x) || !std::isfinite(s_Hit.y) || !std::isfinite(s_Hit.z))
+        return true;
+
+    return coop::Distance(s_Hit, p_To) < 0.8f;
 }
 
 bool SdkWorld::KilledHere(uint64_t p_Id) const {
@@ -3425,6 +3503,24 @@ void SetItemShown(ZHM5Item* p_Item, ZEntityRef p_Ref, bool p_Shown) {
         p_Ref.SetProperty("m_bVisible", p_Shown);
 }
 
+// Mission items each player needs in their own game (case files and other intel, keycards,
+// envelopes, tapes): taken by the partner, left here for our 47 to take too. Hidden, the game here
+// never counted them (players took the case file: "the mod sees it but the game doesn't").
+bool EachTakesTheirOwn(const ZHM5Item* p_Item) {
+    if (!p_Item || !p_Item->m_pItemConfigDescriptor)
+        return false;
+
+    switch (p_Item->m_pItemConfigDescriptor->m_ItemConfig.m_ItemType) {
+        case eItemType::eOther_GenericPickup:
+        case eItemType::eOther_Keycard_A:
+        case eItemType::eOther_ContractEnvelope:
+        case eItemType::eOther_SecurityTape:
+            return true;
+        default:
+            return false;
+    }
+}
+
 uint64_t Mix(uint64_t p_A, uint64_t p_B) {
     return (p_A ^ (p_B + 0x9E3779B97F4A7C15ull + (p_A << 6) + (p_A >> 2))) * 0x100000001B3ull;
 }
@@ -3737,6 +3833,13 @@ void SdkWorld::ApplyPeerItem(const coop::ItemChange& p_Change) {
             return;
         }
 
+        if (EachTakesTheirOwn(s_Item)) {
+            m_NearItems.erase(p_Change.id);
+            BlackBox::Note("item", "the partner took %s (%llu), a mission item: left here for our 47 to take too", ItemRepository(s_Item).c_str(),
+                static_cast<unsigned long long>(p_Change.id));
+            return;
+        }
+
         m_PeerHeldItems.insert(p_Change.id);
         m_NearItems.erase(p_Change.id);
         SetItemShown(s_Item, s_Ref, false);
@@ -3871,7 +3974,7 @@ void SdkWorld::OnCopyCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
     if (s_It == m_Copies.end() || !p_Item.m_entityRef) {
         // Given up on meanwhile: not left lying at the world's origin.
         if (p_Item.m_entityRef && Globals::WorldInventory)
-            Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
+            DestroyWorldItem(p_Item);
 
         return;
     }
@@ -3937,7 +4040,7 @@ void SdkWorld::RemoveCopy(uint64_t p_Id) {
             SetItemShown(s_Item, s_It->second.item, false);
 
             if (Globals::WorldInventory)
-                Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, TEntityRef<IItemBase>(s_It->second.item));
+                DestroyWorldItem(TEntityRef<IItemBase>(s_It->second.item));
         }
     }
 
@@ -4675,12 +4778,21 @@ void SdkWorld::ResendAllBodies(std::vector<coop::ItemChange>& p_Out) {
         if (!s_Actor || !ActorDown(s_Actor) || s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped || !ActorTransform(s_Actor, s_Xf))
             continue;
 
+        // Own only (the client's, see coop::IGameWorld::ResendBodies): not one put down here for
+        // the partner that our 47 never touched.
+        if (m_ResendOwnOnly && m_DownForPartner.count(s_Id)) {
+            const auto s_Known = m_Bodies.find(s_Id);
+
+            if (s_Known == m_Bodies.end() || s_Known->second.handledAt < 0.0)
+                continue;
+        }
+
         const bool s_Hidden = s_Actor->m_bBodyHidden;
         auto& s_Body = m_Bodies[s_Id];
         s_Body.agreed = s_Body.last = s_Xf.pos;
         s_Body.hidden = s_Hidden;
         s_Body.handled = false;
-        p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | (s_Hidden ? coop::ItemFlag_BodyHidden : 0)), s_Xf });
+        p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | coop::ItemFlag_Again | (s_Hidden ? coop::ItemFlag_BodyHidden : 0)), s_Xf });
         ++s_Told;
     }
 
@@ -4691,7 +4803,7 @@ void SdkWorld::ResendAllBodies(std::vector<coop::ItemChange>& p_Out) {
 
         coop::Transform s_Where;
         s_Where.pos = s_Body.agreed;
-        p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | coop::ItemFlag_BodyHidden), s_Where });
+        p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | coop::ItemFlag_Again | coop::ItemFlag_BodyHidden), s_Where });
         ++s_Told;
     }
 
@@ -4708,6 +4820,29 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::ItemChange>& p_Out) {
         ResendAllBodies(p_Out);
     }
 
+    coop::Transform s_Local;
+    const bool s_HaveLocal = GetLocalAvatar(s_Local);
+
+    // The partner's word on bodies that were in our 47's hands: applied now that our 47 let go.
+    for (auto s_Held = m_PeerBodiesHeld.begin(); s_Held != m_PeerBodiesHeld.end();) {
+        const auto s_Npc = m_NpcsById.find(s_Held->first);
+        const auto s_Known = m_Bodies.find(s_Held->first);
+        ZActor* s_Actor = s_Npc != m_NpcsById.end() ? s_Npc->second : nullptr;
+
+        if (s_Actor && ActorDown(s_Actor) && (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped ||
+                                             (s_Known != m_Bodies.end() && coop::BodyInOurHands(s_Known->second, m_Now)))) {
+            ++s_Held;
+            continue;
+        }
+
+        const coop::ItemChange s_Change = s_Held->second;
+        s_Held = m_PeerBodiesHeld.erase(s_Held);
+
+        // Only a put-away: where they had it is older than where our 47 just left it (told as ours).
+        if (s_Actor && ActorDown(s_Actor) && (s_Change.flags & coop::ItemFlag_BodyHidden))
+            ApplyPeerBody(s_Change);
+    }
+
     for (const auto& [s_Id, s_Actor] : m_NpcsById) {
         coop::Transform s_Xf;
 
@@ -4716,11 +4851,6 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::ItemChange>& p_Out) {
 
         const auto [s_It, s_New] = m_Bodies.try_emplace(s_Id);
         auto& s_Body = s_It->second;
-
-        if (s_New) {
-            s_Body.downAt = m_Now;
-            s_Body.hidden = s_Actor->m_bBodyHidden;
-        }
 
         // Put away in the partner's game: nothing to drag here and no knock-out icon over it (players
         // dragged the invisible body, and guards saw it while it was dragged). The game may set
@@ -4772,74 +4902,69 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::ItemChange>& p_Out) {
             }
         }
 
-        // In our 47's hands (even right after the takedown).
-        if (s_Actor != m_RemoteVictim && (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped))
-            s_Body.handled = true;
+        // Where it lies, whether our 47 has it, what to tell (see coop::ScanBody).
+        coop::BodyScan s_Scan;
+        s_Scan.xf = s_Xf;
+        s_Scan.dragFlag = s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped;
+        s_Scan.hiddenFlag = s_Actor->m_bBodyHidden;
+        s_Scan.partnersHands = s_Actor == m_RemoteVictim;
+        s_Scan.beingPulled = m_MovedBodies.count(s_Id) != 0;
+        s_Scan.downForPartner = m_DownForPartner.count(s_Id) != 0;
+        s_Scan.haveLocal = s_HaveLocal;
+        s_Scan.local = s_Local.pos;
+        const coop::BodyTold s_Told = coop::ScanBody(s_Id, s_Body, s_New, s_Scan, m_Now, p_Out);
 
-        // Where it fell, in each game its own way (a fall takes a few seconds): nothing to tell. The
-        // partner's victim moves with their stream.
-        if (m_Now - s_Body.downAt < 4.0 || s_Actor == m_RemoteVictim) {
-            s_Body.agreed = s_Body.last = s_Xf.pos;
-            s_Body.stillSince = m_Now;
-            continue;
-        }
-
-        if (coop::Distance(s_Xf.pos, s_Body.last) > 0.05f) {
-            s_Body.last = s_Xf.pos;
-            s_Body.stillSince = m_Now;
-        }
-
-        if (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped)
-            continue;
-
-        // Where it came to lie, once, when it fell in our game (not one we put down for the
-        // partner): theirs fell its own way, and may lie somewhere else (down stairs, say).
-        if (!s_Body.restTold && !s_Body.handled && !s_Body.hidden && !m_DownForPartner.count(s_Id) && !m_MovedBodies.count(s_Id) &&
-            m_Now - s_Body.stillSince > 1.0) {
-            s_Body.restTold = true;
-            p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | coop::ItemFlag_Rest), s_Xf });
-        }
-
-        const bool s_Hidden = s_Actor->m_bBodyHidden;
-        // Dragged or dumped by our 47, more than a nudge, and at rest for a moment. A body sliding
-        // or settling by itself (each game's physics its own way) isn't news: told as moved, the
-        // partner's game hid it, and players saw bodies vanish that nobody had touched.
-        const bool s_Moved = s_Body.handled && coop::Distance(s_Xf.pos, s_Body.agreed) > 1.5f && m_Now - s_Body.stillSince > 0.6;
-
-        // Put away (or out again) only counts when our 47 did it, as for a move.
-        if ((s_Hidden == s_Body.hidden || !s_Body.handled) && !s_Moved)
-            continue;
-
-        s_Body.hidden = s_Hidden;
-        s_Body.agreed = s_Xf.pos;
-        s_Body.handled = false;
-        p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | (s_Hidden ? coop::ItemFlag_BodyHidden : 0)), s_Xf });
-
-        if (m_Trace)
-            m_Trace(std::string("body: ") + s_Actor->m_sActorName.c_str() + (s_Hidden ? " put away" : " moved") + ", told to the partner");
+        if (m_Trace && (s_Told == coop::BodyTold::Moved || s_Told == coop::BodyTold::PutAway))
+            m_Trace(std::string("body: ") + s_Actor->m_sActorName.c_str() + (s_Told == coop::BodyTold::PutAway ? " put away" : " moved") + ", told to the partner");
     }
 
     // A body the game took out of the mission (disabled) after our 47 put it away somewhere (only
     // then: the game takes bodies out for other reasons too).
+    // (Or lately, though told as moved on the way, see handledAt.) Gone from the game's actors
+    // altogether right after our 47 had it: put away too (told nothing, the partner saw the body
+    // dragged to the container and left lying there).
     for (auto& [s_Id, s_Body] : m_Bodies) {
-        if (s_Body.gone || s_Body.hidden || !s_Body.handled || m_NpcsById.contains(s_Id))
+        if (s_Body.gone || s_Body.hidden || !(s_Body.handled || m_Now - s_Body.handledAt < coop::BodyTuning::handledLately) ||
+            m_NpcsById.contains(s_Id))
             continue;
 
+        coop::BodyPresence s_Presence = coop::BodyPresence::Absent;
+
         for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
-            if (s_Entry.m_pInterfaceRef && !s_Entry.m_pInterfaceRef->m_bEnabled && s_Entry.m_entityRef &&
-                s_Entry.m_entityRef->GetType() && s_Entry.m_entityRef->GetType()->m_nEntityID == s_Id) {
-                s_Body.gone = s_Body.hidden = true;
-                coop::Transform s_Where;
-                s_Where.pos = s_Body.agreed;
-                p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | coop::ItemFlag_BodyHidden), s_Where });
+            if (s_Entry.m_pInterfaceRef && s_Entry.m_entityRef && s_Entry.m_entityRef->GetType() && s_Entry.m_entityRef->GetType()->m_nEntityID == s_Id) {
+                s_Presence = s_Entry.m_pInterfaceRef->m_bEnabled ? coop::BodyPresence::Enabled : coop::BodyPresence::Disabled;
                 break;
             }
         }
+
+        if (coop::ScanUnlistedBody(s_Id, s_Body, s_Presence, m_Now, p_Out) != coop::BodyTold::Nothing && m_Trace)
+            m_Trace("body: " + std::to_string(s_Id) + (s_Presence == coop::BodyPresence::Disabled ? " taken out of the mission" : " gone from the game") +
+                " after our 47 put it away, told to the partner as put away");
     }
 }
 
 void SdkWorld::ApplyPeerBody(const coop::ItemChange& p_Change) {
     ZActor* s_Actor = FindNpc(p_Change.id);
+
+    // Told again (a rejoin, a hitch) about one our 47 had lately: ours is newer (see PeerBodyIsStale).
+    if (const auto s_Known = m_Bodies.find(p_Change.id); s_Known != m_Bodies.end() && coop::PeerBodyIsStale(s_Known->second, p_Change.flags, m_Now)) {
+        if (m_Trace)
+            m_Trace("body: " + std::to_string(p_Change.id) + " told again by the partner, but our 47 moved it lately: ours stands");
+
+        return;
+    }
+
+    // In our 47's hands right now (both players at one body): kept, and applied once our 47 lets
+    // go of it. Dropped, the partner's dump was never applied here: in the container in their game,
+    // lying where our 47 left it in ours (a body scenario's find).
+    if (s_Actor && ActorDown(s_Actor) && !(p_Change.flags & coop::ItemFlag_Rest)) {
+        const auto s_Known = m_Bodies.find(p_Change.id);
+
+        if (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped || (s_Known != m_Bodies.end() && coop::BodyInOurHands(s_Known->second, m_Now))) {
+            m_PeerBodiesHeld[p_Change.id] = p_Change;
+            return;
+        }
+    }
 
     // In our 47's hands right now, or not a body here (yet).
     if (!s_Actor || s_Actor == m_LocalVictim || !ActorDown(s_Actor) || s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped)
@@ -5126,6 +5251,22 @@ bool ItemDrawn(const ZHM5Item* p_Item) {
     return false;
 }
 
+// What kind of item it is for the hands (its main animation set: a pistol, a rifle, a suitcase...),
+// 0 if unknown. Sent with what our 47 holds, so a game that can't make that very item (not in its
+// mission's resources) shows one of the same kind.
+int ItemKind(const ZHM5Item* p_Item) {
+    if (!p_Item || !p_Item->m_pItemConfigDescriptor)
+        return 0;
+
+    const int s_Kind = static_cast<int>(p_Item->m_pItemConfigDescriptor->m_ItemConfig.m_eMainAnimSetType);
+    return s_Kind > 0 && s_Kind < 64 ? s_Kind : 0;
+}
+
+// "repository id|kind" (the kind left off when unknown, see coop::JoinHeld).
+std::string WithKind(const std::string& p_Repo, const ZHM5Item* p_Item) {
+    return coop::JoinHeld(p_Repo, ItemKind(p_Item));
+}
+
 // Where an item is, in our 47's own frame: x to its right, y behind it (characters face -Y), z up.
 coop::Vec3 InFrameOf(const coop::Transform& p_Of, const coop::Vec3& p_At) {
     const coop::Quat s_Inv = { -p_Of.rot.x, -p_Of.rot.y, -p_Of.rot.z, p_Of.rot.w };
@@ -5187,7 +5328,7 @@ std::string SdkWorld::LocalHeldItem() const {
 
         if (OnBack(s_At)) {
             if (m_BackItem.empty())
-                m_BackItem = s_Repo;
+                m_BackItem = WithKind(s_Repo, p_Item);
 
             return;
         }
@@ -5197,7 +5338,7 @@ std::string SdkWorld::LocalHeldItem() const {
 
         if (s_Score < s_BestHand) {
             s_BestHand = s_Score;
-            m_HeldItem = s_Repo;
+            m_HeldItem = WithKind(s_Repo, p_Item);
         }
     }, true);
 
@@ -5311,11 +5452,57 @@ int SdkWorld::ForgetStandInItem(const ZEntityRef& p_Item) {
     return ForgetItemRaw(s_Handler->m_pAttachmentHandler, reinterpret_cast<void**>(&s_Handler->m_rMainWeapon), 3, RawEntity(p_Item));
 }
 
+void SdkWorld::ShowStandInItem(StandInSlot& p_Slot, bool p_Shown) {
+    p_Slot.hidden = !p_Shown;
+
+    if (!p_Slot.item)
+        return;
+
+    auto* s_Item = p_Slot.item.m_entityRef.QueryInterface<ZHM5Item>();
+
+    if (!s_Item)
+        return;
+
+    // Its geometry and its own switch, as SetItemShown does, but never its pickup (always off on
+    // the stand-in's items, see FinalizeStandInPending).
+    if (s_Item->m_rGeomentity.m_entityRef)
+        s_Item->m_rGeomentity.m_entityRef.SetProperty("m_bVisible", p_Shown);
+
+    if (s_Item->m_pGeomEntity.m_entityRef && s_Item->m_pGeomEntity.m_entityRef != s_Item->m_rGeomentity.m_entityRef)
+        s_Item->m_pGeomEntity.m_entityRef.SetProperty("m_bVisible", p_Shown);
+
+    if (s_Item->m_rItemVisible.m_entityRef)
+        s_Item->m_rItemVisible.m_entityRef.SetProperty("m_bValue", p_Shown);
+
+    p_Slot.item.m_entityRef.SetProperty("m_bVisible", p_Shown);
+    m_StandInChangedAt = m_Now;
+}
+
+std::string SdkWorld::LoadedItemOfKind(int p_Kind, const std::string& p_Not) const {
+    if (p_Kind <= 0)
+        return {};
+
+    std::string s_Found;
+
+    ForEachItem([&](uint64_t, ZHM5Item* p_Item, const ZEntityRef&) {
+        if (!s_Found.empty() || ItemKind(p_Item) != p_Kind)
+            return;
+
+        if (std::string s_Repo = ItemRepository(p_Item); !s_Repo.empty() && s_Repo != p_Not)
+            s_Found = std::move(s_Repo);
+    }, true);
+
+    return s_Found;
+}
+
 void SdkWorld::DropStandInItem(StandInSlot& p_Slot) {
     if (p_Slot.item && m_PartnerActor) {
+        // Hidden first: let go of and destroyed, a gun was still seen hanging where the hand was
+        // (one more at each holster).
+        ShowStandInItem(p_Slot, false);
         m_PartnerActor->ReleaseItem(p_Slot.item, false);
         const int s_Forgotten = ForgetStandInItem(p_Slot.item.m_entityRef);
-        Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, TEntityRef<IItemBase>(p_Slot.item.m_entityRef));
+        DestroyWorldItem(TEntityRef<IItemBase>(p_Slot.item.m_entityRef));
         BlackBox::Note("standin", "item %s taken (%d stale refs cleared%s)", p_Slot.shown.c_str(), s_Forgotten,
             s_Forgotten < 0 ? ": layout not as expected" : "");
         m_StandInChangedAt = m_Now;
@@ -5325,7 +5512,7 @@ void SdkWorld::DropStandInItem(StandInSlot& p_Slot) {
     }
 
     p_Slot.item = {};
-    p_Slot.shown.clear();
+    coop::HeldDropped(p_Slot);
 }
 
 void SdkWorld::UpdateStandInItem() {
@@ -5344,35 +5531,51 @@ void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
     if (&p_Slot == &m_BackSlot && s_Want == m_HandSlot.wanted)
         s_Want.clear();
 
-    // Asked for already: the copy is on its way (a few frames while its resource loads). One that
-    // never came in 5 s is let go of (its late answer is ignored, see OnStandInItemCreated).
-    // Come already and waiting for the other slot's (see FinalizeStandInPending): not given up.
-    if (p_Slot.ticket && (p_Slot.arrived || m_Now - p_Slot.askedAt < 5.0))
+    // What to do (see coop::PlanHeldSlot: hide on a holster, show on a draw, give up on what never
+    // came, one of its kind for an item this game can't make).
+    const std::string s_Was = p_Slot.shown, s_WasMade = p_Slot.made;
+    const coop::HeldPlan s_Plan = coop::PlanHeldSlot(p_Slot, s_Want, static_cast<bool>(p_Slot.item), p_Slot.ticket != 0, m_Now, m_StandInItemsOff,
+        [this](int p_Kind, const std::string& p_Not) { return LoadedItemOfKind(p_Kind, p_Not); });
+
+    if (s_Plan.wait)
         return;
 
-    if (p_Slot.ticket) {
+    if (s_Plan.giveUp) {
         // Given up on: its entry leaves the stand-in's pending list too. Left there with no item,
         // the game's next attach read it and faulted (hitman3+0xcac02 reading 0x0, from
         // FinalizePendingItems: a player's crash report, 0.15.0), and the stand-in carried nothing
         // for the rest of the mission.
         p_Slot.ticket = 0;
-        p_Slot.arrived = false;
         PruneStandInPending();
 
         // The other slot's item may have been waiting on this one (see OnStandInItemCreated).
         FinalizeStandInPending();
+        if (s_Want == s_Was)
+            BlackBox::Note("standin", "%s never came (5 s): taken as one this game can't make", s_WasMade.c_str());
+        else
+            BlackBox::Note("standin", "%s let go of on its way: the partner holds something else now", s_WasMade.c_str());
     }
 
-    p_Slot.ticket = 0;
+    if (s_Plan.hide) {
+        ShowStandInItem(p_Slot, false);
 
-    if (s_Want == p_Slot.shown && (s_Want.empty() || p_Slot.item))
-        return;
+        if (m_Trace)
+            m_Trace("held item: " + s_Was + " put away, hidden in the stand-in's hand");
+    }
 
-    DropStandInItem(p_Slot);
+    if (s_Plan.show) {
+        ShowStandInItem(p_Slot, true);
 
-    // An item the game can't make here (not in this mission's resources) is tried again later.
-    // After a fault in the game's attach, this stand-in is given nothing more.
-    if (s_Want.empty() || m_StandInItemsOff || (s_Want == p_Slot.failedFor && m_Now - p_Slot.failedAt < 10.0))
+        if (m_Trace)
+            m_Trace("held item: " + s_Was + " drawn again, shown");
+    }
+
+    if (s_Plan.drop) {
+        p_Slot.shown = s_Was; // (for its log line)
+        DropStandInItem(p_Slot);
+    }
+
+    if (s_Plan.request.empty())
         return;
 
     ZEntityRef s_ActorRef = m_PartnerActor->m_pInventoryHandler->m_rActor.m_entityRef;
@@ -5380,19 +5583,23 @@ void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
     if (!s_ActorRef)
         return;
 
+    const std::string& s_Make = s_Plan.request;
+    std::string s_Repo;
+    int s_Kind = 0;
+    coop::SplitHeld(s_Want, s_Repo, s_Kind);
+
     const uint64_t s_NewId = Functions::ZEntityManager_GenerateDynamicObjectID->Call(Globals::EntityManager, s_ActorRef,
         EDynamicEntityType::eDET_CharacterInventoryItem, 0);
     const ZMemberDelegate<SdkWorld, void(uint32_t, TEntityRef<IItemBase>)> s_Delegate(this, &SdkWorld::OnStandInItemCreated);
-    const uint32_t s_Ticket = Functions::ZWorldInventory_RequestNewItem->Call(Globals::WorldInventory, ZRepositoryID(ZString(s_Want)),
+    const uint32_t s_Ticket = Functions::ZWorldInventory_RequestNewItem->Call(Globals::WorldInventory, ZRepositoryID(ZString(s_Make)),
         s_Delegate, s_NewId, false, {}, s_ActorRef);
 
     if (s_Ticket == *Globals::WorldInventory_InvalidTicket) {
-        p_Slot.failedAt = m_Now;
-        p_Slot.failedFor = s_Want;
-        p_Slot.shown.clear();
+        coop::HeldRefused(p_Slot, s_Want, s_Make, m_Now);
+        BlackBox::Note("standin", "%s can't be made here%s", s_Make.c_str(), s_Make == s_Repo ? ": one of its kind next" : " (stand-in item)");
 
         if (m_Trace)
-            m_Trace("held item: " + s_Want + " can't be made here");
+            m_Trace("held item: " + s_Make + " can't be made here");
 
         return;
     }
@@ -5410,12 +5617,13 @@ void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
     m_StandInTickets.insert(s_Ticket);
 
     p_Slot.ticket = s_Ticket;
-    p_Slot.arrived = false;
-    p_Slot.askedAt = m_Now;
-    p_Slot.shown = s_Want;
+    coop::HeldAsked(p_Slot, s_Want, s_Make, m_Now);
+
+    if (s_Make != s_Repo)
+        BlackBox::Note("standin", "the partner's %s isn't in this game: %s of its kind (%d) stands in for it", s_Repo.c_str(), s_Make.c_str(), s_Kind);
 
     if (m_Trace)
-        m_Trace(std::string("held item: asked for ") + s_Want + " (" + p_Where + ")");
+        m_Trace(std::string("held item: asked for ") + s_Make + (s_Make != s_Repo ? " (standing in for " + s_Repo + ")" : std::string()) + " (" + p_Where + ")");
 }
 
 void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
@@ -5425,7 +5633,7 @@ void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_I
         // Given up on (or the stand-in gone): not left lying at the world's origin, and its entry
         // (if one is still there) not left pending with no item.
         if (p_Item.m_entityRef && Globals::WorldInventory)
-            Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
+            DestroyWorldItem(p_Item);
 
         if (m_PartnerActor && m_PartnerActor->m_pInventoryHandler)
             PruneStandInPending();
@@ -5448,14 +5656,15 @@ void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_I
     // attach it to, so it isn't made at all, and the slot asks again.
     if (!s_Found || !p_Item.m_entityRef) {
         if (p_Item.m_entityRef && Globals::WorldInventory)
-            Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
+            DestroyWorldItem(p_Item);
 
         s_Slot->ticket = 0;
         s_Slot->arrived = false;
         s_Slot->item = {};
-        s_Slot->failedAt = m_Now; // asked again in 10 s, not every frame
-        s_Slot->failedFor = s_Slot->shown;
+        s_Slot->retryAt = m_Now + coop::HeldTuning::answerWithoutEntry; // asked again in 10 s, not every frame
+        s_Slot->retryFor = s_Slot->shown;
         s_Slot->shown.clear();
+        s_Slot->made.clear();
         PruneStandInPending();
         BlackBox::Note("standin", "item for ticket %u came with no pending entry (or no item): asked again later", p_Ticket);
         return;
@@ -5542,11 +5751,12 @@ void SdkWorld::FinalizeStandInPending() {
 
         if (!s_Attached) {
             s_Slot->item = {};
-            s_Slot->failedAt = m_Now;
-            s_Slot->failedFor = s_Slot->shown;
+            s_Slot->retryAt = m_Now + coop::HeldTuning::answerWithoutEntry;
+            s_Slot->retryFor = s_Slot->shown;
             CoopLog::Fmt(coop::LogLevel::Warn, "standin", "the game faulted attaching %s to the stand-in: it carries nothing until the next mission",
                 s_Slot->shown.c_str());
             s_Slot->shown.clear();
+            s_Slot->made.clear();
             continue;
         }
 
@@ -5761,6 +5971,21 @@ void SdkWorld::FindDoors() {
             s_Place(s_Action->m_3dPromptPosition.m_entityRef, s_Watched);
             s_Place(s_Action->m_Object, s_Watched);
             s_Place(s_Ref, s_Watched);
+
+            // Placed nowhere by those (a painting's switch, a safe's dial: never shared, so both
+            // players had to use it), the other things it is placed by: where its prompts show,
+            // the box our 47 must stand in, what it lights up, what hears it.
+            if (!s_Watched.hasPos && s_Action->m_aPromptPositions.size() < 16)
+                for (const auto& s_Prompt : s_Action->m_aPromptPositions)
+                    s_Place(s_Prompt.m_entityRef, s_Watched);
+
+            s_Place(s_Action->m_rActivateBoxVolume.m_entityRef, s_Watched);
+
+            if (!s_Watched.hasPos && s_Action->m_aUIHighlightGeom.size() < 16)
+                for (const auto& s_Geom : s_Action->m_aUIHighlightGeom)
+                    s_Place(s_Geom.m_entityRef, s_Watched);
+
+            s_Place(s_Action->m_Listener, s_Watched);
             s_Actions.emplace(s_Ref.m_pObj, s_Watched);
 
             // Its steps are entities of their own, with their own pins.

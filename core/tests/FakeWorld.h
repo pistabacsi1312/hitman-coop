@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "coop/BodyTracker.h"
 #include "coop/Session.h"
 
 // Stands in for HITMAN: a player, an optional partner stand-in, and NPCs walking circles.
@@ -137,6 +138,12 @@ public:
     // NPCs the game gave no Kill event for here (a puppet that only reads as dead).
     std::unordered_set<uint64_t> noKillEvent;
     bool KilledHere(uint64_t p_Id) const override { return !noKillEvent.count(p_Id); }
+    // Walls everywhere: no NPC sees our player (beyond SessionConfig::sightNear).
+    bool blind = false;
+    // NPCs face the way they walk (else they all face this world's up, and see no one beyond
+    // sightNear): the soak test, where who they see hands them over all the time.
+    bool faceWalk = false;
+    bool LineOfSight(const coop::Vec3&, const coop::Vec3&) const override { return !blind; }
 
     // How many KillNpc calls for an NPC do nothing first (the game's kill didn't take: a target
     // in a setpiece or a scripted act, say).
@@ -152,23 +159,127 @@ public:
             return;
         }
 
-        if (auto s_It = npcs.find(p_Id); s_It != npcs.end())
+        if (auto s_It = npcs.find(p_Id); s_It != npcs.end()) {
             s_It->second.flags &= ~coop::NpcFlag_Alive;
+            downForPartner.insert(p_Id);
+        }
     }
 
     int bodyResends = 0;
-    void ResendBodies() override { ++bodyResends; }
+    void ResendBodies(bool p_OwnOnly) override {
+        ++bodyResends;
+
+        // As the plugin's ResendAllBodies: every body, where it lies and whether it is put away
+        // (own only: not those put down for the partner that our 47 never handled).
+        if (bodySync)
+            for (const auto& [s_Id, s_Npc] : npcs)
+                if (Down(s_Npc) && !draggedNow.count(s_Id) &&
+                    !(p_OwnOnly && downForPartner.count(s_Id) && bodies[s_Id].handledAt < 0.0)) {
+                    auto& s_Body = bodies[s_Id];
+                    s_Body.agreed = s_Body.last = s_Npc.xf.pos;
+                    s_Body.hidden = hiddenNpc.count(s_Id) != 0;
+                    s_Body.handled = false;
+                    itemChanges.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | coop::ItemFlag_Again | (s_Body.hidden ? coop::ItemFlag_BodyHidden : 0)), s_Npc.xf });
+                }
+    }
+
+    // Bodies (bodySync): what is told of them goes through coop::ScanBody as in the plugin, and the
+    // partner's word is applied as the plugin's ApplyPeerBody does (a body moved where theirs is,
+    // put away where they put it away).
+    bool bodySync = false;
+    double now = 0.0;                          // advanced by StepNpcs
+    std::map<uint64_t, coop::BodyRecord> bodies;
+    std::set<uint64_t> draggedNow;             // in our 47's hands this moment
+    std::set<uint64_t> hiddenNpc;              // put away (in a container)
+    std::set<uint64_t> downForPartner;         // killed or knocked out here for the partner
+    std::map<uint64_t, coop::ItemChange> peerBodiesHeld; // the partner's word, waiting for our 47 to let go
+    static bool Down(const coop::NpcState& n) { return !n.Alive() || (n.flags & coop::NpcFlag_Pacified); }
+
+    void ScanBodies() {
+        if (!bodySync || !inScene)
+            return;
+
+        // The partner's word on bodies that were in our 47's hands: applied now it let go.
+        for (auto s_Held = peerBodiesHeld.begin(); s_Held != peerBodiesHeld.end();) {
+            if (draggedNow.count(s_Held->first) || coop::BodyInOurHands(bodies[s_Held->first], now)) {
+                ++s_Held;
+                continue;
+            }
+
+            const coop::ItemChange s_Change = s_Held->second;
+            s_Held = peerBodiesHeld.erase(s_Held);
+
+            if (s_Change.flags & coop::ItemFlag_BodyHidden)
+                ApplyPeerBody(s_Change);
+        }
+
+        for (const auto& [s_Id, s_Npc] : npcs) {
+            if (!Down(s_Npc))
+                continue;
+
+            const auto [s_It, s_New] = bodies.try_emplace(s_Id);
+            coop::BodyScan s_Scan;
+            s_Scan.xf = s_Npc.xf;
+            s_Scan.dragFlag = draggedNow.count(s_Id) != 0;
+            s_Scan.hiddenFlag = hiddenNpc.count(s_Id) != 0;
+            s_Scan.downForPartner = downForPartner.count(s_Id) != 0;
+            s_Scan.haveLocal = true;
+            s_Scan.local = player.pos;
+            coop::ScanBody(s_Id, s_It->second, s_New, s_Scan, now, itemChanges);
+        }
+    }
+
+    void ApplyPeerBody(const coop::ItemChange& p_Change) {
+        auto s_It = npcs.find(p_Change.id);
+
+        if (s_It == npcs.end() || !Down(s_It->second) || coop::PeerBodyIsStale(bodies[p_Change.id], p_Change.flags, now))
+            return;
+
+        // In our 47's hands: kept until it lets go (as the plugin does).
+        if (!(p_Change.flags & coop::ItemFlag_Rest) && (draggedNow.count(p_Change.id) || coop::BodyInOurHands(bodies[p_Change.id], now))) {
+            peerBodiesHeld[p_Change.id] = p_Change;
+            return;
+        }
+
+        if (draggedNow.count(p_Change.id))
+            return;
+
+        auto& s_Body = bodies[p_Change.id];
+
+        if (p_Change.flags & coop::ItemFlag_Rest) {
+            if (downForPartner.count(p_Change.id) && !s_Body.handled && !s_Body.hidden && !s_Body.peerHidden)
+                s_It->second.xf.pos = p_Change.xf.pos;
+
+            return;
+        }
+
+        s_It->second.xf.pos = p_Change.xf.pos;
+        s_Body.agreed = s_Body.last = p_Change.xf.pos;
+        s_Body.stillSince = now;
+        s_Body.handled = false;
+
+        if (p_Change.flags & coop::ItemFlag_BodyHidden) {
+            hiddenNpc.insert(p_Change.id);
+            s_Body.hidden = s_Body.peerHidden = true;
+        }
+    }
 
     // The mission's targets (contract targets).
     std::unordered_set<uint64_t> targets;
     bool IsTarget(uint64_t p_Id) const override { return targets.count(p_Id) != 0; }
 
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override {
+        ScanBodies();
         p_Out.insert(p_Out.end(), itemChanges.begin(), itemChanges.end());
         itemChanges.clear();
     }
 
-    void ApplyPeerItem(const coop::ItemChange& p_Change) override { peerItems.push_back(p_Change); }
+    void ApplyPeerItem(const coop::ItemChange& p_Change) override {
+        peerItems.push_back(p_Change);
+
+        if (bodySync && (p_Change.flags & coop::ItemFlag_Body))
+            ApplyPeerBody(p_Change);
+    }
     void ResetItems() override { ++itemResets; }
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override { p_Out = alerts; }
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override {
@@ -198,8 +309,10 @@ public:
             return;
         }
 
-        if (auto s_It = npcs.find(p_Id); s_It != npcs.end())
+        if (auto s_It = npcs.find(p_Id); s_It != npcs.end()) {
             s_It->second.flags |= coop::NpcFlag_Pacified;
+            downForPartner.insert(p_Id);
+        }
     }
     void OnPeerChat(const std::string& p_Text, bool p_Quick) override { chat.push_back((p_Quick ? "!" : "") + p_Text); }
     void OnPeerMark(uint64_t p_Id, const coop::Vec3& p_Pos, uint8_t p_Kind) override {
@@ -233,13 +346,23 @@ public:
 
     // Every NPC walks its own circle at 1.2 m/s.
     void StepNpcs(float p_Dt) {
+        now += p_Dt;
+
         for (auto& [s_Id, s_Npc] : npcs) {
-            if (!s_Npc.Alive() || puppets.count(s_Id))
+            // Dead or knocked out: lies where it fell.
+            if (!s_Npc.Alive() || (s_Npc.flags & coop::NpcFlag_Pacified) || puppets.count(s_Id))
                 continue;
 
             float& s_Phase = npcPhase[s_Id];
             s_Phase += p_Dt * 1.2f / Radius(s_Id);
             s_Npc.xf.pos = NpcPosition(s_Id, s_Phase);
+
+            // Facing the way it walks (its -Y along its circle, in this world's x-z ground).
+            if (faceWalk) {
+                const float s_Yaw = 3.14159265f - s_Phase;
+                const float s_C = std::cos(s_Yaw * 0.5f), s_B = std::sin(s_Yaw * 0.5f), s_S = 0.70710678f;
+                s_Npc.xf.rot = { s_C * s_S, s_B * s_S, -s_B * s_S, s_C * s_S };
+            }
         }
     }
 

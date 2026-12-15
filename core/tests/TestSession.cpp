@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 #include "FakeWorld.h"
@@ -432,6 +433,86 @@ TEST(Session_NpcOwnershipFollowsThePlayers) {
     d.client.Leave("bye", d.t);
     d.Step(1.0);
     CHECK(d.hostWorld.puppets.empty());
+}
+
+// The players in the same area (the host within ownerHostKeepRange of everything): an NPC right
+// by the client's 47 is still the client's to run, or it never sees the client's 47 (a Dartmoor
+// session: all 111 NPCs the host's for 36 minutes, the client never spotted).
+TEST(Session_NpcRightByTheClientIsTheClientsInTheHostsArea) {
+    Duo d(38);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000);            // NPC 0 walks a 6 m circle round the client
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 32.f, 0.f, 0.f }; // 26-38 m from it, 1-15 m from NPC 1
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000), "NPC 0 not the client's");
+    CHECK_MSG(!d.hostWorld.puppets.count(0x1001) && d.clientWorld.puppets.count(0x1001), "NPC 1 not the host's");
+
+    // The host walks over to the client: it comes back to the host (and stays, see ownerHoldTime).
+    d.hostWorld.player.pos = d.clientWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Step(9.0);
+    CHECK_MSG(!d.hostWorld.puppets.count(0x1000), "NPC 0 didn't come back to the host");
+
+    float s_Worst = 0.f;
+    for (const auto& [id, npc] : d.hostWorld.npcs)
+        s_Worst = std::max(s_Worst, Distance(npc.xf.pos, d.clientWorld.npcs[id].xf.pos));
+
+    CHECK_MSG(s_Worst < 1.0f, "worst disagreement %.2f m", s_Worst);
+}
+
+static bool HasLogLine(const FakeWorld& w, const std::string& needle);
+
+// Who an NPC can see runs it, not who is nearer: an NPC facing the client's 47 is the client's
+// (so it can spot them), though the host stands nearer behind it; out of its sight, it goes back
+// by distance.
+TEST(Session_NpcThatSeesTheClientIsTheClients) {
+    Duo d(39);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    const Quat c_FacingPlusX { 0.f, 0.f, 0.70710678f, 0.70710678f }; // its -Y turned to +X
+    d.hostWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 14.f, 0.f, 0.f }; // in front, 8-20 m
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { -10.f, 0.f, 0.f }; // behind it, 4-16 m
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000), "the NPC facing the client isn't the client's");
+    CHECK(HasLogLine(d.clientWorld, "1000 can see our 47"));
+
+    // Walls between them from now on: once its sight has run out (sightHold), the host's again.
+    d.clientWorld.blind = true;
+    d.Step(20.0);
+    CHECK_MSG(!d.hostWorld.puppets.count(0x1000) && d.clientWorld.puppets.count(0x1000), "it didn't go back to the host");
+
+    float s_Worst = 0.f;
+    for (const auto& [id, npc] : d.hostWorld.npcs)
+        s_Worst = std::max(s_Worst, Distance(npc.xf.pos, d.clientWorld.npcs[id].xf.pos));
+
+    CHECK_MSG(s_Worst < 1.0f, "worst disagreement %.2f m", s_Worst);
+}
+
+// Seen by both players: the nearer one runs it.
+TEST(Session_NpcThatSeesBothIsTheNearerOnes) {
+    Duo d(40);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    const Quat c_FacingPlusX { 0.f, 0.f, 0.70710678f, 0.70710678f };
+    d.hostWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 10.f, 0.f, 0.f };   // in front, 4-16 m
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 20.f, 0.f, 0.f }; // in front, 14-24 m
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(4.0);
+    CHECK_MSG(!d.hostWorld.puppets.count(0x1000) && d.clientWorld.puppets.count(0x1000), "the NPC seeing both isn't the nearer host's");
+
+    // They swap places: once the hold is over, the client (now nearer) runs it.
+    std::swap(d.hostWorld.player.pos, d.clientWorld.player.pos);
+    d.Step(10.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000), "it didn't go to the nearer client");
 }
 
 TEST(Session_NpcsComeBackWhenThePlayersMeet) {
@@ -2362,9 +2443,13 @@ TEST(Session_SoakBothGamesAgreeInTheEnd) {
         d.net->config = { 0.03, 0.15, 0.03, 0.01, false };
         d.HostLoads(c_Miami, 12);
         d.ClientLoads(c_Miami, 12, 0.f);
-        d.hostWorld.player.pos = FakeWorld::Center(0x1000);
-        d.clientWorld.player.pos = FakeWorld::Center(0x1008);
+        // Off their circles' centres, so the NPCs walking round face each player now and then
+        // (and hand over by sight).
+        // Every other session the players stand together, by the same NPC (who it sees decides).
+        d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 3.f, 0.f, 2.f };
+        d.clientWorld.player.pos = s_Seed % 2 ? FakeWorld::Center(0x1008) + Vec3 { -2.f, 0.f, 3.f } : FakeWorld::Center(0x1000) + Vec3 { -3.f, 0.f, -2.f };
         d.hostWorld.targets = d.clientWorld.targets = { 0x1003, 0x1009 };
+        d.hostWorld.faceWalk = d.clientWorld.faceWalk = true;
         d.Start();
 
         if (!d.StepUntilSynced(5.0)) {
@@ -2458,6 +2543,14 @@ TEST(Session_SoakBothGamesAgreeInTheEnd) {
                     !s_Npc.Alive() ? "dead" : s_HostDown ? "knocked out" : "up", !s_Theirs.Alive() ? "dead" : s_ClientDown ? "knocked out" : "up");
                 s_Why += s_Text;
             }
+        }
+
+        if (std::getenv("SOAK_TRACE")) {
+            size_t s_Sight = 0;
+            for (const auto* w : { &d.hostWorld, &d.clientWorld })
+                for (const auto& l : w->logLines)
+                    s_Sight += l.find("can see our 47") != std::string::npos ? 1 : 0;
+            std::fprintf(stderr, "seed %u: %zu sight hand-overs logged\n", s_Seed, s_Sight);
         }
 
         if (!s_Why.empty() && std::getenv("SOAK_DUMP")) {
@@ -2665,4 +2758,821 @@ TEST(Session_BackFromAHostFreeze) {
         CHECK_MSG(d.host.Synced() && d.client.Synced(), "not together again after the host's freeze (%s link)", s_Bad ? "bad" : "good");
         CHECK_MSG(d.t - s_Back <= 5.0, "together again %.1f s after the host's freeze (%s link)", d.t - s_Back, s_Bad ? "bad" : "good");
     }
+}
+
+// ---- Whole missions: maps of every size, players moving about, kills, knock-outs, drops ----------
+// Every session: a map (12, 40 or 120 NPCs), a link (good, average, poor), the players walking
+// between places (apart, or together), NPCs facing the way they walk (so who sees whom decides who
+// runs them), and every few seconds something happening: a kill by either player (targets too), a
+// knock-out, the client's game dropping out a moment, a cut link, a freeze. Checked as it runs: every
+// kill reaches the other game in time when both are together; NPCs don't change hands too often.
+// Checked at the end: both together, every NPC alive/dead/down alike, every NPC in the same place.
+namespace {
+
+struct Walker {
+    Vec3 goal;
+    float speed = 1.5f;
+    double pauseUntil = 0.0;
+};
+
+void Walk(FakeWorld& w, Walker& p_W, double p_Now, float p_Dt, std::mt19937& p_Rng, float p_Width, float p_Depth) {
+    if (p_Now < p_W.pauseUntil)
+        return;
+
+    const Vec3 s_To = p_W.goal - w.player.pos;
+    const float s_Dist = Length(s_To);
+
+    if (s_Dist < 0.5f) {
+        p_W.goal = { std::uniform_real_distribution<float>(0.f, p_Width)(p_Rng), 0.f, std::uniform_real_distribution<float>(0.f, p_Depth)(p_Rng) };
+        p_W.speed = std::uniform_real_distribution<float>(1.0f, 5.0f)(p_Rng);
+        p_W.pauseUntil = p_Now + std::uniform_real_distribution<double>(0.0, 6.0)(p_Rng);
+        return;
+    }
+
+    w.player.pos = w.player.pos + s_To * (std::min(s_Dist, p_W.speed * p_Dt) / s_Dist);
+}
+
+struct ScenarioResult {
+    std::string why;
+    int kills = 0, lateKills = 0;
+    double worstKill = 0.0;
+    int handOvers = 0;
+    double maxFlipsPerMinute = 0.0;
+    double tickMicros = 0.0;
+};
+
+ScenarioResult RunScenario(uint32_t p_Seed) {
+    ScenarioResult r;
+    std::mt19937 s_Rng(p_Seed * 2654435761u);
+    const int c_Sizes[] = { 12, 40, 120 };
+    const int s_Npcs = c_Sizes[p_Seed % 3];
+    const int s_Link = static_cast<int>((p_Seed / 3) % 3); // 0 good, 1 average, 2 poor
+    const bool s_Together = (p_Seed / 9) % 2 == 0;
+
+    Duo d(p_Seed);
+    const SimNetwork::LinkConfig c_Links[] = { { 0.02, 0.06, 0.0, 0.0, false }, { 0.04, 0.12, 0.02, 0.005, false }, { 0.08, 0.25, 0.06, 0.01, false } };
+    d.net->config = c_Links[s_Link];
+    d.HostLoads(c_Miami, s_Npcs);
+    d.ClientLoads(c_Miami, s_Npcs, 0.f);
+    d.hostWorld.faceWalk = d.clientWorld.faceWalk = true;
+    d.hostWorld.targets = d.clientWorld.targets = { 0x1001, 0x1000 + static_cast<uint64_t>(s_Npcs / 2), 0x1000 + static_cast<uint64_t>(s_Npcs - 1) };
+
+    const float s_Width = 40.f * 4.f;
+    const float s_Depth = 40.f * static_cast<float>((s_Npcs + 4) / 5 - 1);
+    Walker s_HostWalk, s_ClientWalk;
+    d.hostWorld.player.pos = { 10.f, 0.f, 10.f };
+    d.clientWorld.player.pos = s_Together ? Vec3 { 12.f, 0.f, 11.f } : Vec3 { s_Width - 10.f, 0.f, s_Depth };
+    s_HostWalk.goal = d.hostWorld.player.pos;
+    s_ClientWalk.goal = d.clientWorld.player.pos;
+
+    // NPC hand-overs, counted on the host: puppet or not, step by step.
+    std::unordered_map<uint64_t, bool> s_WasPuppet;
+    std::unordered_map<uint64_t, std::vector<double>> s_Flips;
+    // Kills waiting to show in the other game: id -> (when, which game must show it, whether it counts).
+    struct Pending { double at; FakeWorld* other; bool counts; bool target; };
+    std::unordered_map<uint64_t, Pending> s_Waiting;
+    double s_TickTime = 0.0;
+    uint64_t s_Ticks = 0;
+    bool s_Cut = false;
+    double s_CutUntil = 0.0;
+    double s_TroubleUntil = -1.0; // a drop, freeze or cut lately: kills then aren't timed
+
+    d.onStep = [&](double p_Now) {
+        Walk(d.hostWorld, s_HostWalk, p_Now, static_cast<float>(d.dt), s_Rng, s_Width, s_Depth);
+
+        if (s_Together) {
+            // The client keeps near the host (2-6 m behind), as players moving together do.
+            const Vec3 s_To = d.hostWorld.player.pos - d.clientWorld.player.pos;
+            const float s_Dist = Length(s_To);
+
+            if (s_Dist > 4.f)
+                d.clientWorld.player.pos = d.clientWorld.player.pos + s_To * (std::min(s_Dist - 4.f, 5.f * static_cast<float>(d.dt)) / s_Dist);
+        }
+        else
+            Walk(d.clientWorld, s_ClientWalk, p_Now, static_cast<float>(d.dt), s_Rng, s_Width, s_Depth);
+
+        if (s_Cut && p_Now >= s_CutUntil) {
+            s_Cut = false;
+            d.net->config.cut = false;
+        }
+
+        for (const auto& [s_Id, s_Npc] : d.hostWorld.npcs) {
+            const bool s_Is = d.hostWorld.puppets.count(s_Id) != 0;
+            bool& s_Was = s_WasPuppet[s_Id];
+
+            if (s_Is != s_Was && d.host.Synced()) {
+                s_Flips[s_Id].push_back(p_Now);
+                ++r.handOvers;
+            }
+
+            s_Was = s_Is;
+        }
+
+        for (auto s_It = s_Waiting.begin(); s_It != s_Waiting.end();) {
+            const NpcState& s_There = s_It->second.other->npcs[s_It->first];
+
+            if (!s_There.Alive()) {
+                const double s_Took = p_Now - s_It->second.at;
+
+                if (s_It->second.counts) {
+                    ++r.kills;
+                    r.worstKill = std::max(r.worstKill, s_Took);
+                    const double s_Allowed = s_Link == 0 ? 2.0 : s_Link == 1 ? 2.5 : 3.5;
+
+                    if (s_Took > s_Allowed)
+                        ++r.lateKills;
+                }
+
+                s_It = s_Waiting.erase(s_It);
+            }
+            else
+                ++s_It;
+        }
+    };
+
+    const auto Tick = [&](double p_Seconds) {
+        const double s_End = d.t + p_Seconds;
+
+        while (d.t < s_End) {
+            const auto s_Start = std::chrono::steady_clock::now();
+            d.Step(d.dt);
+            s_TickTime += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - s_Start).count();
+            ++s_Ticks;
+
+            if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection) {
+                s_TroubleUntil = d.t + 15.0;
+                d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(40000 + (s_Rng() % 20000)) }), c_HostEp, d.t);
+            }
+        }
+    };
+
+    d.Start();
+
+    if (!d.StepUntilSynced(8.0)) {
+        r.why = "never together";
+        return r;
+    }
+
+    Tick(8.0);
+    bool s_Froze = false;
+
+    for (int s_Event = 0; s_Event < 36; ++s_Event) {
+        const int s_Roll = static_cast<int>(s_Rng() % 20);
+        FakeWorld& s_Killer = (s_Rng() % 2) ? d.hostWorld : d.clientWorld;
+        FakeWorld& s_Other = &s_Killer == &d.hostWorld ? d.clientWorld : d.hostWorld;
+
+        // The NPC nearest the killer (who kills what they walk up to), or a target now and then.
+        uint64_t s_Id = 0;
+        float s_Best = 1e9f;
+
+        for (const auto& [s_Npc, s_State] : s_Killer.npcs)
+            if (s_State.Alive() && !(s_State.flags & NpcFlag_Pacified))
+                if (const float s_D = Distance(s_State.xf.pos, s_Killer.player.pos); s_D < s_Best) {
+                    s_Best = s_D;
+                    s_Id = s_Npc;
+                }
+
+        if (s_Rng() % 4 == 0) {
+            const auto& s_Targets = s_Killer.targets;
+            const uint64_t s_T = *std::next(s_Targets.begin(), static_cast<long>(s_Rng() % s_Targets.size()));
+
+            if (s_Killer.npcs[s_T].Alive() && !(s_Killer.npcs[s_T].flags & NpcFlag_Pacified))
+                s_Id = s_T;
+        }
+
+        // What each player is up to: calm, trespassing, or a gun out (who the NPCs go to by).
+        for (Session* s_S : { &d.host, &d.client })
+            if (s_Rng() % 3 == 0) {
+                MsgPlayerState s_State;
+                const uint32_t s_What = s_Rng() % 3;
+                s_State.flags = s_What == 1 ? PlayerFlag_Trespassing : 0;
+                s_State.heldItem = s_What == 2 ? "AAAA-PISTOL|2" : "";
+                s_S->SetLocalPlayerState(s_State);
+            }
+
+        // Walls come and go between the NPCs and each player (indoors, outdoors).
+        if (s_Rng() % 5 == 0)
+            d.hostWorld.blind = s_Rng() % 2 == 0;
+        if (s_Rng() % 5 == 0)
+            d.clientWorld.blind = s_Rng() % 2 == 0;
+
+        if (s_Roll < 8 && s_Id) {
+            // A kill; one in four the other game holds it a moment (a scripted act), a target in a
+            // speech or a cutscene up to a dozen tries.
+            if (s_Rng() % 4 == 0)
+                s_Other.killFails[s_Id] = static_cast<int>(s_Rng() % (s_Killer.targets.count(s_Id) ? 12 : 4));
+
+            s_Killer.npcs[s_Id].flags &= ~NpcFlag_Alive;
+            const bool s_Calm = d.host.Synced() && d.client.Synced() && d.t > s_TroubleUntil && !s_Cut;
+            s_Waiting[s_Id] = { d.t, &s_Other, s_Calm && !s_Other.killFails.count(s_Id), s_Killer.targets.count(s_Id) != 0 };
+        }
+        else if (s_Roll < 11 && s_Id)
+            s_Killer.npcs[s_Id].flags |= NpcFlag_Pacified;
+        else if (s_Roll == 11) {
+            s_TroubleUntil = d.t + 15.0;
+            // One game drops out a moment (a loading hitch).
+            FakeWorld& s_Hitch = (s_Rng() % 2) ? d.hostWorld : d.clientWorld;
+            s_Hitch.inScene = false;
+            Tick(std::uniform_real_distribution<double>(0.1, 0.8)(s_Rng));
+            s_Hitch.inScene = true;
+        }
+        else if (s_Roll == 12) {
+            s_TroubleUntil = d.t + 20.0;
+            s_Cut = true; // the link drops for a few seconds
+            s_CutUntil = d.t + std::uniform_real_distribution<double>(1.0, 6.0)(s_Rng);
+            d.net->config.cut = true;
+        }
+        else if (s_Roll == 13 && !s_Froze) {
+            s_Froze = true;
+            s_TroubleUntil = d.t + 25.0;
+            // One game freezes 3-12 s (the other runs on).
+            const bool s_HostFreezes = s_Rng() % 2 == 0;
+            const double s_For = std::uniform_real_distribution<double>(3.0, 12.0)(s_Rng);
+
+            for (double s_End = d.t + s_For; d.t < s_End;) {
+                d.t += d.dt;
+                d.net->SetTime(d.t);
+                (s_HostFreezes ? d.client : d.host).Tick(d.t, static_cast<float>(d.dt));
+
+                if (s_HostFreezes && d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection)
+                    d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(40000 + (s_Rng() % 20000)) }), c_HostEp, d.t);
+            }
+        }
+
+        Tick(std::uniform_real_distribution<double>(4.0, 10.0)(s_Rng));
+    }
+
+    // Settle: retries, sync checks, a last reconnect.
+    s_Cut = false;
+    d.net->config.cut = false;
+    Tick(60.0);
+
+    if (!d.host.Synced() || !d.client.Synced())
+        r.why = "not together at the end";
+
+    for (const auto& [s_Id, s_Npc] : d.hostWorld.npcs) {
+        const NpcState& s_Theirs = d.clientWorld.npcs[s_Id];
+        const bool s_HostDown = !s_Npc.Alive() || (s_Npc.flags & NpcFlag_Pacified);
+        const bool s_ClientDown = !s_Theirs.Alive() || (s_Theirs.flags & NpcFlag_Pacified);
+
+        if (s_Npc.Alive() != s_Theirs.Alive() || s_HostDown != s_ClientDown) {
+            char s_Text[120];
+            std::snprintf(s_Text, sizeof(s_Text), "%s%llx host %s, client %s", r.why.empty() ? "" : "; ", static_cast<unsigned long long>(s_Id),
+                !s_Npc.Alive() ? "dead" : s_HostDown ? "down" : "up", !s_Theirs.Alive() ? "dead" : s_ClientDown ? "down" : "up");
+            r.why += s_Text;
+        }
+        else if (!s_HostDown && Distance(s_Npc.xf.pos, s_Theirs.xf.pos) > 2.0f) {
+            char s_Text[120];
+            std::snprintf(s_Text, sizeof(s_Text), "%s%llx %.1f m apart", r.why.empty() ? "" : "; ", static_cast<unsigned long long>(s_Id),
+                Distance(s_Npc.xf.pos, s_Theirs.xf.pos));
+            r.why += s_Text;
+        }
+    }
+
+    // Hand-overs: the most any NPC had in one minute.
+    for (const auto& [s_Id, s_Times] : s_Flips) {
+        for (size_t i = 0; i < s_Times.size(); ++i) {
+            size_t n = 0;
+
+            for (size_t j = i; j < s_Times.size() && s_Times[j] - s_Times[i] < 60.0; ++j)
+                ++n;
+
+            r.maxFlipsPerMinute = std::max(r.maxFlipsPerMinute, static_cast<double>(n));
+        }
+    }
+
+    r.tickMicros = s_Ticks ? s_TickTime / static_cast<double>(s_Ticks) : 0.0;
+    return r;
+}
+
+} // namespace
+
+TEST(Session_MissionScenarios) {
+    const uint32_t s_Sessions = std::getenv("SCEN_SESSIONS") ? static_cast<uint32_t>(std::atoi(std::getenv("SCEN_SESSIONS"))) : 6;
+    const uint32_t s_From = std::getenv("SCEN_FROM") ? static_cast<uint32_t>(std::atoi(std::getenv("SCEN_FROM"))) : 1;
+    int s_Bad = 0, s_Kills = 0, s_Late = 0, s_HandOvers = 0;
+    double s_Worst = 0.0, s_MaxFlips = 0.0, s_TickSum = 0.0;
+    std::string s_First;
+
+    for (uint32_t s_Seed = s_From; s_Seed < s_From + s_Sessions; ++s_Seed) {
+        const ScenarioResult r = RunScenario(s_Seed);
+        s_Kills += r.kills;
+        s_Late += r.lateKills;
+        s_HandOvers += r.handOvers;
+        s_Worst = std::max(s_Worst, r.worstKill);
+        s_MaxFlips = std::max(s_MaxFlips, r.maxFlipsPerMinute);
+        s_TickSum += r.tickMicros;
+
+        if (std::getenv("SCEN_TRACE"))
+            std::fprintf(stderr, "scenario %u (%d npcs, link %u, %s): %s | kills %d (late %d, worst %.2f s) | hand-overs %d (max %.0f/min) | %.0f us/step\n",
+                s_Seed, s_Seed % 3 == 0 ? 12 : s_Seed % 3 == 1 ? 40 : 120, (s_Seed / 3) % 3, (s_Seed / 9) % 2 == 0 ? "together" : "apart",
+                r.why.empty() ? "ok" : r.why.c_str(), r.kills, r.lateKills, r.worstKill, r.handOvers, r.maxFlipsPerMinute, r.tickMicros);
+
+        if (!r.why.empty() || r.lateKills) {
+            ++s_Bad;
+
+            if (s_First.empty())
+                s_First = "seed " + std::to_string(s_Seed) + ": " + (r.why.empty() ? std::to_string(r.lateKills) + " late kills" : r.why);
+        }
+    }
+
+    CHECK_MSG(s_Bad == 0, "%d of %u scenarios went wrong (%s)", s_Bad, s_Sessions, s_First.c_str());
+    CHECK_MSG(s_MaxFlips <= 9.0, "an NPC changed hands %.0f times in a minute", s_MaxFlips);
+
+    if (std::getenv("SCEN_TRACE"))
+        std::fprintf(stderr, "scenarios: %u, kills timed %d (late %d, worst %.2f s), hand-overs %d (max %.0f/min), %.0f us/step (both games)\n",
+            s_Sessions, s_Kills, s_Late, s_Worst, s_HandOvers, s_MaxFlips, s_TickSum / std::max(1u, s_Sessions));
+}
+
+// Bodies end to end: players kill, drag bodies about and dump them in containers while links drop,
+// games freeze and the client rejoins. What each game tells goes through coop::ScanBody (the
+// plugin's own decisions) and the session's item messages; at the end, every body lies in the same
+// place in both games, put away in both or in neither.
+namespace {
+
+std::string RunBodyScenario(uint32_t p_Seed, int& p_Drags, int& p_Dumps) {
+    std::mt19937 s_Rng(p_Seed * 40503u + 7);
+    Duo d(p_Seed + 5000);
+    const SimNetwork::LinkConfig c_Links[] = { { 0.02, 0.06, 0.0, 0.0, false }, { 0.04, 0.12, 0.03, 0.005, false }, { 0.08, 0.25, 0.07, 0.01, false } };
+    d.net->config = c_Links[p_Seed % 3];
+    d.HostLoads(c_Miami, 20);
+    d.ClientLoads(c_Miami, 20, 0.f);
+    d.hostWorld.bodySync = d.clientWorld.bodySync = true;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 4.f, 0.f, 0.f };
+    d.clientWorld.player.pos = (p_Seed % 2) ? FakeWorld::Center(0x1007) : FakeWorld::Center(0x1001);
+
+    // A drag in progress: whose game, which body, which way, until when.
+    struct Drag { FakeWorld* w = nullptr; uint64_t id = 0; Vec3 dir; double until = 0.0; bool dump = false; };
+    Drag s_Drag;
+
+    d.onStep = [&](double p_Now) {
+        if (!s_Drag.w)
+            return;
+
+        auto& s_Npc = s_Drag.w->npcs[s_Drag.id];
+
+        if (p_Now < s_Drag.until) {
+            const Vec3 s_Step = s_Drag.dir * (1.2f * static_cast<float>(d.dt));
+            s_Npc.xf.pos = s_Npc.xf.pos + s_Step;
+            s_Drag.w->player.pos = s_Npc.xf.pos + Vec3 { 0.8f, 0.f, 0.f };
+            return;
+        }
+
+        if (s_Drag.dump && !s_Drag.w->hiddenNpc.count(s_Drag.id)) {
+            if (p_Now < s_Drag.until + 1.0)
+                return; // the dump animation, still in hand
+            s_Drag.w->hiddenNpc.insert(s_Drag.id);
+        }
+
+        s_Drag.w->draggedNow.erase(s_Drag.id);
+        s_Drag = {};
+    };
+
+    const auto Tick = [&](double p_Seconds) {
+        for (const double s_End = d.t + p_Seconds; d.t < s_End;) {
+            d.Step(d.dt);
+
+            if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection)
+                d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(30000 + (s_Rng() % 30000)) }), c_HostEp, d.t);
+        }
+    };
+
+    d.Start();
+
+    if (!d.StepUntilSynced(8.0))
+        return "never together";
+
+    Tick(5.0);
+    bool s_Froze = false;
+
+    for (int s_Event = 0; s_Event < 24; ++s_Event) {
+        const int s_Roll = static_cast<int>(s_Rng() % 12);
+        FakeWorld& s_W = (s_Rng() % 2) ? d.hostWorld : d.clientWorld;
+        const uint64_t s_Id = 0x1000 + s_Rng() % 20;
+        auto& s_Npc = s_W.npcs[s_Id];
+
+        if (s_Roll < 4 && s_Npc.Alive() && !(s_Npc.flags & NpcFlag_Pacified)) {
+            // A kill or a knock-out where our 47 stands by it.
+            s_W.player.pos = s_Npc.xf.pos + Vec3 { 0.8f, 0.f, 0.f };
+
+            if (s_Rng() % 2)
+                s_Npc.flags &= ~NpcFlag_Alive;
+            else
+                s_Npc.flags |= NpcFlag_Pacified;
+        }
+        else if (s_Roll < 8 && !s_Drag.w && FakeWorld::Down(s_Npc) && !s_W.hiddenNpc.count(s_Id)) {
+            // Drag a body (ours to have: down here, not in a container) 3-10 m, maybe into a container.
+            s_W.player.pos = s_Npc.xf.pos + Vec3 { 0.8f, 0.f, 0.f };
+            const float s_Angle = std::uniform_real_distribution<float>(0.f, 6.283f)(s_Rng);
+            s_Drag = { &s_W, s_Id, { std::cos(s_Angle), 0.f, std::sin(s_Angle) }, d.t + std::uniform_real_distribution<double>(2.5, 8.0)(s_Rng), s_Rng() % 2 == 0 };
+            s_W.draggedNow.insert(s_Id);
+            ++p_Drags;
+            p_Dumps += s_Drag.dump ? 1 : 0;
+        }
+        else if (s_Roll == 8) {
+            d.net->config.cut = true; // the link drops a few seconds
+            Tick(std::uniform_real_distribution<double>(1.0, 5.0)(s_Rng));
+            d.net->config.cut = false;
+        }
+        else if (s_Roll == 9) {
+            // A loading hitch in one game or the other.
+            FakeWorld& s_Hitch = (s_Rng() % 2) ? d.hostWorld : d.clientWorld;
+            s_Hitch.inScene = false;
+            Tick(std::uniform_real_distribution<double>(0.1, 0.8)(s_Rng));
+            s_Hitch.inScene = true;
+        }
+        else if (s_Roll == 10 && !s_Froze) {
+            s_Froze = true;
+            const bool s_HostFreezes = s_Rng() % 2 == 0;
+
+            for (double s_End = d.t + std::uniform_real_distribution<double>(3.0, 12.0)(s_Rng); d.t < s_End;) {
+                d.t += d.dt;
+                d.net->SetTime(d.t);
+                (s_HostFreezes ? d.client : d.host).Tick(d.t, static_cast<float>(d.dt));
+
+                if (s_HostFreezes && d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection)
+                    d.client.Join(d.net->Open({ 0x0A000002, static_cast<uint16_t>(30000 + (s_Rng() % 30000)) }), c_HostEp, d.t);
+            }
+        }
+
+        Tick(std::uniform_real_distribution<double>(4.0, 12.0)(s_Rng));
+    }
+
+    Tick(60.0);
+    std::string s_Why;
+
+    if (!d.host.Synced() || !d.client.Synced())
+        s_Why = "not together at the end";
+
+    for (const auto& [s_Id, s_Npc] : d.hostWorld.npcs) {
+        const auto& s_Theirs = d.clientWorld.npcs[s_Id];
+
+        if (!FakeWorld::Down(s_Npc) || !FakeWorld::Down(s_Theirs))
+            continue;
+
+        const bool s_HostHid = d.hostWorld.hiddenNpc.count(s_Id) != 0, s_ClientHid = d.clientWorld.hiddenNpc.count(s_Id) != 0;
+        char s_Text[120] = {};
+
+        if (s_HostHid != s_ClientHid)
+            std::snprintf(s_Text, sizeof(s_Text), "%llx put away in the %s's game only", static_cast<unsigned long long>(s_Id), s_HostHid ? "host" : "client");
+        else if (!s_HostHid && Distance(s_Npc.xf.pos, s_Theirs.xf.pos) > 1.0f)
+            std::snprintf(s_Text, sizeof(s_Text), "%llx lies %.1f m apart", static_cast<unsigned long long>(s_Id), Distance(s_Npc.xf.pos, s_Theirs.xf.pos));
+
+        if (s_Text[0])
+            s_Why += (s_Why.empty() ? "" : "; ") + std::string(s_Text);
+    }
+
+    if (!s_Why.empty() && std::getenv("BODY_DUMP")) {
+        for (const auto* w : { &d.hostWorld, &d.clientWorld }) {
+            for (const auto& c : w->peerItems)
+                if (c.flags & ItemFlag_Body)
+                    std::fprintf(stderr, "%s applied body %llx flags %u at %.2f %.2f\n", w->name.c_str(), static_cast<unsigned long long>(c.id), c.flags, c.xf.pos.x, c.xf.pos.z);
+
+            for (const auto& [id, n] : w->npcs)
+                if (FakeWorld::Down(n))
+                    std::fprintf(stderr, "%s body %llx at %.2f %.2f%s%s\n", w->name.c_str(), static_cast<unsigned long long>(id), n.xf.pos.x, n.xf.pos.z,
+                        w->hiddenNpc.count(id) ? " hidden" : "", w->downForPartner.count(id) ? " (for partner)" : "");
+        }
+    }
+
+    return s_Why;
+}
+
+} // namespace
+
+TEST(Session_BodiesAgreeThroughDropsAndRejoins) {
+    const uint32_t s_Sessions = std::getenv("BODY_SESSIONS") ? static_cast<uint32_t>(std::atoi(std::getenv("BODY_SESSIONS"))) : 6;
+    const uint32_t s_From = std::getenv("BODY_FROM") ? static_cast<uint32_t>(std::atoi(std::getenv("BODY_FROM"))) : 1;
+    int s_Bad = 0, s_Drags = 0, s_Dumps = 0;
+    std::string s_First;
+
+    for (uint32_t s_Seed = s_From; s_Seed < s_From + s_Sessions; ++s_Seed) {
+        const std::string s_Why = RunBodyScenario(s_Seed, s_Drags, s_Dumps);
+
+        if (std::getenv("BODY_TRACE"))
+            std::fprintf(stderr, "bodies %u: %s\n", s_Seed, s_Why.empty() ? "ok" : s_Why.c_str());
+
+        if (!s_Why.empty()) {
+            ++s_Bad;
+
+            if (s_First.empty())
+                s_First = "seed " + std::to_string(s_Seed) + ": " + s_Why;
+        }
+    }
+
+    CHECK_MSG(s_Bad == 0, "%d of %u body sessions ended apart (%s); %d drags, %d dumps", s_Bad, s_Sessions, s_First.c_str(), s_Drags, s_Dumps);
+}
+
+// The client's game crashes and starts the mission over: its NPCs all stand again where they began.
+// The host's deaths and knock-outs come back, and every body (the host's own, dragged and put away,
+// and the client's old kills) lies where it lies in the host's game. The rejoined client tells
+// nothing of the bodies it only put down for the host (where they fell in its fresh mission).
+TEST(Session_CrashedClientGetsEveryBodyBackWhereItLies) {
+    Duo d(64);
+    d.HostLoads(c_Miami, 8);
+    d.ClientLoads(c_Miami, 8, 0.f);
+    d.hostWorld.bodySync = d.clientWorld.bodySync = true;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = FakeWorld::Center(0x1004);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+
+    // The host kills 1001 and drags it 6 m; knocks out 1002 and puts it in a container; the client
+    // kills 1004.
+    d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.hostWorld.npcs[0x1002].flags |= NpcFlag_Pacified;
+    d.clientWorld.npcs[0x1004].flags &= ~NpcFlag_Alive;
+    d.Step(6.0);
+    d.hostWorld.draggedNow.insert(0x1001);
+
+    for (int i = 0; i < 300; ++i) { // 5 s at 1.2 m/s
+        d.hostWorld.npcs[0x1001].xf.pos.x += 1.2f / 60.f;
+        d.hostWorld.player.pos = d.hostWorld.npcs[0x1001].xf.pos;
+        d.Step(d.dt);
+    }
+
+    d.hostWorld.draggedNow.erase(0x1001);
+    d.hostWorld.hiddenNpc.insert(0x1002);
+    d.hostWorld.draggedNow.insert(0x1002);
+    d.Step(1.0);
+    d.hostWorld.draggedNow.erase(0x1002);
+    d.Step(5.0);
+    REQUIRE(Distance(d.clientWorld.npcs[0x1001].xf.pos, d.hostWorld.npcs[0x1001].xf.pos) < 1.0f);
+    REQUIRE(d.clientWorld.hiddenNpc.count(0x1002));
+
+    for (uint64_t s_Id = 0x1000; s_Id < 0x1008; ++s_Id)
+        d.hostWorld.noKillEvent.insert(s_Id);
+
+    // The crash.
+    d.net->config.cut = true;
+    d.Step(12.0);
+    d.net->config.cut = false;
+
+    FakeWorld s_World("again");
+    s_World.bodySync = true;
+    Session s_Again(s_World, Duo::WithName({}, "Client"));
+    s_World.player.pos = FakeWorld::Center(0x1004);
+    s_Again.Join(d.net->Open({ 0x0A000002, 50002 }), c_HostEp, d.t);
+    bool s_Loaded = false;
+
+    for (int i = 0; i < 60 * 20; ++i) {
+        d.Step(d.dt);
+        SceneDesc s_Scene;
+
+        if (!s_Loaded && s_Again.GetHostScene(s_Scene)) {
+            s_World.LoadScene(s_Scene, 8, 0.f);
+            s_Again.OnLocalSceneLoaded();
+            s_Loaded = true;
+        }
+
+        s_World.StepNpcs(static_cast<float>(d.dt));
+        s_Again.Tick(d.t, static_cast<float>(d.dt));
+    }
+
+    REQUIRE(s_Again.Synced());
+    CHECK(!s_World.npcs[0x1001].Alive() && (s_World.npcs[0x1002].flags & NpcFlag_Pacified) && !s_World.npcs[0x1004].Alive());
+    CHECK_MSG(Distance(s_World.npcs[0x1001].xf.pos, d.hostWorld.npcs[0x1001].xf.pos) < 1.0f, "the dragged body lies %.1f m from the host's",
+        Distance(s_World.npcs[0x1001].xf.pos, d.hostWorld.npcs[0x1001].xf.pos));
+    CHECK_MSG(s_World.hiddenNpc.count(0x1002), "the body the host put away isn't put away in the rejoined game");
+    CHECK_MSG(Distance(s_World.npcs[0x1004].xf.pos, d.hostWorld.npcs[0x1004].xf.pos) < 1.0f, "the client's old kill lies %.1f m from the host's",
+        Distance(s_World.npcs[0x1004].xf.pos, d.hostWorld.npcs[0x1004].xf.pos));
+    // The host's bodies stayed where they were (nothing of the fresh mission's moved them).
+    CHECK(d.hostWorld.hiddenNpc.count(0x1002));
+}
+
+// How much the session costs each game per frame on a big map (300 NPCs, as Paris), both players
+// walking about, NPCs facing their way, sight checks on and off. Run with PERF=1 to see the numbers;
+// checked against a budget either way (a 60 fps frame is 16,667 us).
+TEST(Perf_SessionOnABigMap) {
+    for (const bool s_Sight : { true, false }) {
+        SessionConfig s_Cfg;
+        s_Cfg.sightRange = s_Sight ? 25.f : 0.f;
+        Duo d(91, s_Cfg, s_Cfg);
+        d.HostLoads(c_Miami, 300);
+        d.ClientLoads(c_Miami, 300, 0.f);
+        d.hostWorld.faceWalk = d.clientWorld.faceWalk = true;
+        d.hostWorld.player.pos = { 20.f, 0.f, 20.f };
+        d.clientWorld.player.pos = { 60.f, 0.f, 60.f };
+        d.Start();
+        REQUIRE(d.StepUntilSynced(5.0));
+        d.Step(5.0);
+        double s_HostUs = 0.0, s_ClientUs = 0.0, s_HostWorst = 0.0, s_ClientWorst = 0.0;
+        const int s_Frames = 60 * 30;
+
+        for (int i = 0; i < s_Frames; ++i) {
+            d.t += d.dt;
+            d.net->SetTime(d.t);
+            d.hostWorld.StepNpcs(static_cast<float>(d.dt));
+            d.clientWorld.StepNpcs(static_cast<float>(d.dt));
+            d.hostWorld.player.pos.x = 20.f + 15.f * static_cast<float>(std::sin(d.t * 0.2));
+            d.clientWorld.player.pos.z = 60.f + 15.f * static_cast<float>(std::cos(d.t * 0.15));
+
+            auto s_A = std::chrono::steady_clock::now();
+            d.host.Tick(d.t, static_cast<float>(d.dt));
+            auto s_B = std::chrono::steady_clock::now();
+            d.client.Tick(d.t, static_cast<float>(d.dt));
+            auto s_C = std::chrono::steady_clock::now();
+            const double h = std::chrono::duration<double, std::micro>(s_B - s_A).count();
+            const double c = std::chrono::duration<double, std::micro>(s_C - s_B).count();
+            s_HostUs += h;
+            s_ClientUs += c;
+            s_HostWorst = std::max(s_HostWorst, h);
+            s_ClientWorst = std::max(s_ClientWorst, c);
+        }
+
+        if (std::getenv("PERF"))
+            std::fprintf(stderr, "300 NPCs, sight %s: host %.0f us/frame (worst %.0f), client %.0f us/frame (worst %.0f)\n", s_Sight ? "on " : "off",
+                s_HostUs / s_Frames, s_HostWorst, s_ClientUs / s_Frames, s_ClientWorst);
+
+        // Well under a tenth of a frame on average (this machine is slower than a gaming PC).
+        CHECK_MSG(s_HostUs / s_Frames < 1500.0 && s_ClientUs / s_Frames < 1500.0, "host %.0f us, client %.0f us a frame", s_HostUs / s_Frames, s_ClientUs / s_Frames);
+    }
+}
+
+// ---- Version 11: who the NPCs see, tuned ----------------------------------------------------------
+
+namespace {
+MsgPlayerState Trespassing() {
+    MsgPlayerState s;
+    s.flags = PlayerFlag_Trespassing;
+    return s;
+}
+
+MsgPlayerState GunOut() {
+    MsgPlayerState s;
+    s.heldItem = "AAAA-PISTOL|2";
+    return s;
+}
+
+const Quat c_FacingPlusX { 0.f, 0.f, 0.70710678f, 0.70710678f }; // an NPC's -Y turned to +X
+}
+
+TEST(Sight11_PlayerItWouldReactToIsTheirsFromFurther) {
+    MsgPlayerState s_Calm;
+    CHECK(!PlayerNoticeable(s_Calm));
+    CHECK(PlayerNoticeable(Trespassing()) && PlayerNoticeable(GunOut()));
+    MsgPlayerState s_Case;
+    s_Case.heldItem = "DDDD-CASE|17";
+    CHECK(!PlayerNoticeable(s_Case));
+    MsgPlayerState s_Hunted;
+    s_Hunted.threat = Threat_Hunted;
+    CHECK(PlayerNoticeable(s_Hunted));
+
+    for (const bool s_Notice : { false, true }) {
+        Duo d(41);
+        d.HostLoads(c_Miami, 10);
+        d.ClientLoads(c_Miami, 10, 0.f);
+        d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+        d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 24.f, 0.f, 0.f };  // in front, 18-30 m (often within 25)
+        d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { -10.f, 0.f, 0.f }; // behind it
+        if (s_Notice)
+            d.client.SetLocalPlayerState(Trespassing());
+        d.Start();
+        REQUIRE(d.StepUntilSynced(2.0));
+        int s_ClientRan = 0;
+
+        for (int i = 0; i < 20; ++i) {
+            d.Step(0.5);
+            s_ClientRan += d.clientWorld.puppets.count(0x1000) ? 0 : 1;
+        }
+
+        if (s_Notice)
+            CHECK_MSG(s_ClientRan > 0, "a guard seeing a trespasser at 18-25 m never went to them");
+        else
+            CHECK_MSG(s_ClientRan == 0, "a guard seeing a calm player at 18+ m went to them (%d)", s_ClientRan);
+    }
+}
+
+// Seen by both: the one it would react to gets it, even if further.
+TEST(Sight11_NoticeablePlayerWinsOverNearer) {
+    Duo d(42);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 9.f, 0.f, 0.f };   // in front, 3-15 m: nearer
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 14.f, 0.f, 1.f }; // in front, further
+    d.client.SetLocalPlayerState(GunOut());
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(4.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000), "the guard went to the nearer calm host");
+
+    // The client puts the gun away and the host draws one: back to the host (once the hold is over).
+    d.client.SetLocalPlayerState({});
+    d.host.SetLocalPlayerState(GunOut());
+    d.Step(10.0);
+    CHECK_MSG(!d.hostWorld.puppets.count(0x1000), "it didn't come back to the host with the gun out");
+}
+
+// A trespasser walking into a guard's view: the guard is theirs within half a second (two checks
+// and the round trip were well over that).
+TEST(Sight11_HandedOverQuickly) {
+    Duo d(43);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { -10.f, 0.f, 0.f };
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 0.f, 0.f, 60.f }; // far off
+    d.client.SetLocalPlayerState(Trespassing());
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(9.0); // any earlier hand-over held long over
+    REQUIRE(d.clientWorld.puppets.count(0x1000));
+
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 14.f, 0.f, 0.f }; // steps into its view
+    double s_Took = -1.0;
+
+    for (double s_Start = d.t; d.t < s_Start + 3.0;) {
+        d.Step(d.dt);
+
+        if (!d.clientWorld.puppets.count(0x1000)) {
+            s_Took = d.t - s_Start;
+            break;
+        }
+    }
+
+    CHECK_MSG(s_Took >= 0.0 && s_Took < 0.5, "handed over after %.2f s", s_Took);
+}
+
+// A guard alert in the host's game (searching for the client) that changes hands keeps that alert
+// in the client's game a while, instead of going calm at once.
+TEST(Sight11_AlertCarriedAcrossAHandOver) {
+    Duo d(44);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { -10.f, 0.f, 0.f };
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 0.f, 0.f, 60.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(9.0);
+    REQUIRE(d.clientWorld.puppets.count(0x1000));
+
+    // Alert in the host's game.
+    d.hostWorld.alerts = { { 0x1000, 3 } };
+    d.Step(1.0);
+    d.client.SetLocalPlayerState(Trespassing());
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 14.f, 0.f, 0.f };
+    d.Step(1.0);
+    REQUIRE(!d.clientWorld.puppets.count(0x1000));
+    // The host's AI doesn't run it any more: its alert stops coming.
+    d.hostWorld.alerts.clear();
+    d.Step(3.0);
+    const auto Has = [&] { return std::any_of(d.clientWorld.peerAlerts.begin(), d.clientWorld.peerAlerts.end(), [](const NpcAlert& a) { return a.id == 0x1000 && a.tension == 3; }); };
+    CHECK_MSG(Has(), "the guard went calm at once in the client's game");
+    d.Step(8.0);
+    CHECK_MSG(!Has(), "the carried alert never ended");
+}
+
+// A rejoining client numbers its new connection far from where its last one got to, though that
+// one is gone by then: close by, an old packet still on its way was taken by the host's new
+// connection and every packet of the new one read as old (the "ready" never counted).
+TEST(Session_RejoinNumbersFarFromTheLastConnection) {
+    int s_Checked = 0;
+
+    for (uint32_t s_Seed = 900; s_Seed < 930; ++s_Seed) {
+        Duo d(s_Seed);
+        bool s_Have = false;
+        uint16_t s_Last = 0;
+        int s_Near = 0, s_New = 0;
+        d.net->tap = [&](const Endpoint& p_From, const uint8_t* p_Data, size_t p_Size) {
+            uint16_t s_Seq = 0;
+            if (!(p_From == c_ClientEp) || !Connection::PacketSeq(p_Data, p_Size, s_Seq))
+                return;
+            const int s_Gap = std::abs(static_cast<int16_t>(static_cast<uint16_t>(s_Seq - s_Last)));
+            if (s_Have && s_Gap > 64) {
+                ++s_New;
+                s_Near += s_Gap < 4096 ? 1 : 0;
+            }
+            s_Have = true;
+            s_Last = s_Seq;
+        };
+
+        d.HostLoads(c_Miami, 2);
+        d.ClientLoads(c_Miami, 2, 0.f);
+        d.Start();
+        REQUIRE(d.StepUntilSynced(5.0));
+
+        for (int r = 0; r < 3; ++r) {
+            d.Step(2.0 + (s_Seed % 7) * 0.3);
+            d.net->config.cut = true;
+            bool s_Synced = false;
+            for (double s_End = d.t + 40.0; d.t < s_End && !s_Synced;) {
+                if (d.t > s_End - 26.0)
+                    d.net->config.cut = false;
+                d.Step(d.dt);
+                // As the plugin's auto-reconnect does, from the same address (Steam's always is).
+                if (d.client.Status().state == SessionState::Failed && d.client.Status().lostConnection)
+                    d.client.Join(d.net->Open(c_ClientEp), c_HostEp, d.t);
+                s_Synced = !d.net->config.cut && d.host.Synced() && d.client.Synced();
+            }
+            CHECK_MSG(s_Synced, "seed %u rejoin %d", s_Seed, r);
+        }
+
+        CHECK_MSG(s_Near == 0, "seed %u: %d of %d new connections numbered near the last", s_Seed, s_Near, s_New);
+        s_Checked += s_New;
+    }
+
+    CHECK_MSG(s_Checked >= 60, "only %d new connections seen", s_Checked);
 }

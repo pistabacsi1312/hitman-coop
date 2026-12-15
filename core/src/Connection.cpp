@@ -192,6 +192,14 @@ bool Connection::IsPacket(const uint8_t* p_Data, size_t p_Size) {
         p_Data[1] == (kPacketMagic >> 8);
 }
 
+bool Connection::PacketSeq(const uint8_t* p_Data, size_t p_Size, uint16_t& p_Seq) {
+    if (!IsPacket(p_Data, p_Size))
+        return false;
+
+    p_Seq = static_cast<uint16_t>(p_Data[2] | (p_Data[3] << 8));
+    return true;
+}
+
 bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     if (!IsPacket(p_Data, p_Size)) {
         ++m_Stats.packetsMalformed;
@@ -252,6 +260,39 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     if (!s_Reader.AtEnd() || s_Messages.size() != s_Count) {
         ++m_Stats.packetsMalformed;
         return false;
+    }
+
+    // An answer to a packet we never sent: another connection's, from the same address (an old
+    // one's packet still on its way). Taken, it moved this connection's count ahead of every
+    // packet the partner's new connection sent, and those all read as old duplicates from then
+    // on (a soak session's find). Our numbers go up by one a packet, so the packet it names must
+    // be one of the last we sent.
+    if (m_Stats.packetsSent > 0 && !(s_Ack == 0x8000 && s_AckBits == 0)) {
+        const uint16_t s_Behind = static_cast<uint16_t>(static_cast<uint16_t>(m_LocalSeq - 1) - s_Ack);
+
+        if (s_Behind >= 0x8000 || s_Behind >= m_Stats.packetsSent) {
+            ++m_Stats.packetsMalformed;
+            return false;
+        }
+    }
+
+    // Not an answer to us (see RequireAnswer): another connection's, from the same address.
+    if (!m_HasRemoteSeq && m_RequireAnswer && !(s_Ack == 0x8000 && s_AckBits == 0)) {
+        bool s_Ours = false;
+
+        for (uint32_t i = 0; i <= 32 && !s_Ours; ++i) {
+            if (i > 0 && !(s_AckBits & (1u << (i - 1))))
+                continue;
+
+            const uint16_t s_Acked = static_cast<uint16_t>(s_Ack - i);
+            const auto& s_Sent = m_SentPackets[s_Acked % m_SentPackets.size()];
+            s_Ours = s_Sent.valid && s_Sent.seq == s_Acked;
+        }
+
+        if (!s_Ours) {
+            ++m_Stats.packetsMalformed;
+            return false;
+        }
     }
 
     // A packet far ahead of what this connection has been getting, while it has been getting them

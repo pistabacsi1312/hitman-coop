@@ -270,18 +270,43 @@ void MsgNpcClaim::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U64(id);
     w.U16(tenths);
+
+    if (bySight)
+        w.U8(1);
 }
 
 bool MsgNpcClaim::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U64(id) && r.U16(tenths) && id != 0;
+    if (!(r.U32(epoch) && r.U64(id) && r.U16(tenths) && id != 0))
+        return false;
+
+    uint8_t s_Sight = 0;
+
+    if (r.Remaining() && (!r.U8(s_Sight) || s_Sight != 1))
+        return false;
+
+    bySight = s_Sight == 1;
+    return true;
 }
 
 void MsgSceneReady::Write(ByteWriter& w) const {
     w.U32(epoch);
+
+    if (again)
+        w.U8(1);
 }
 
 bool MsgSceneReady::Read(ByteReader& r) {
-    return r.U32(epoch);
+    if (!r.U32(epoch))
+        return false;
+
+    uint8_t s_Again = 0;
+
+    // Only ever sent as 1: anything else is no message of ours.
+    if (r.Remaining() && (!r.U8(s_Again) || s_Again != 1))
+        return false;
+
+    again = s_Again == 1;
+    return true;
 }
 
 void MsgAvatarState::Write(ByteWriter& w) const {

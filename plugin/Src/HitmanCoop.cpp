@@ -290,6 +290,7 @@ HitmanCoop::~HitmanCoop() {
 
 void HitmanCoop::Init() {
     m_GameVersion = DetectGameVersion();
+    SdkWorld::SetGameVersion(m_GameVersion);
     m_LanAddress = coop::LocalLanAddress();
     m_TailscaleAddress = coop::LocalTailscaleAddress();
     LoadSettings();
@@ -1451,6 +1452,15 @@ void HitmanCoop::ProcessCommands(double p_Now) {
         s_Config.playerName = s_Command.name.empty() ? "Agent" : s_Command.name;
         s_Config.modVersion = c_ModVersion;
         s_Config.gameVersion = m_GameVersion;
+        // NPCs go to the player they can see (both players can be spotted); off: by distance only,
+        // as before. [sync] npcs_by_sight in HitmanCoop.ini.
+        s_Config.sightRange = GetSettingBool("sync", "npcs_by_sight", true) ? 25.f : 0.f;
+        // Tuned (version 11): suspicion first, quicker hand-overs, alerts carried across, calm
+        // players taken over close up only. [sync] npcs_by_sight_tuned = false: as version 10.
+        s_Config.sightTuned = GetSettingBool("sync", "npcs_by_sight_tuned", true);
+
+        if (!s_Config.sightTuned)
+            s_Config.sightInterval = 0.25;
 
         m_Session = std::make_unique<coop::Session>(m_World, s_Config);
         m_Relay.reset();

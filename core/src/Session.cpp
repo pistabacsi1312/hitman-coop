@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include <limits>
 
@@ -91,6 +92,7 @@ void Session::Host(std::unique_ptr<IDatagramSocket> p_Socket) {
 void Session::Join(std::unique_ptr<IDatagramSocket> p_Socket, const Endpoint& p_Host, double p_Now) {
     m_Socket = std::move(p_Socket);
     m_Conn = std::make_unique<Connection>(p_Host, NewSeqBase(p_Now));
+    m_Conn->RequireAnswer();
     m_Role = SessionRole::Client;
     m_State = SessionState::Connecting;
     m_Message = "Connecting to " + p_Host.ToString() + "...";
@@ -586,6 +588,9 @@ void Session::FlushTo(double p_Now) {
 
     for (const auto& s_Datagram : m_OutScratch)
         m_Socket->SendTo(m_Conn->Remote(), s_Datagram.data(), s_Datagram.size());
+
+    m_LastSeqSent = m_Conn->NextLocalSeq();
+    m_HaveLastSeq = true;
 }
 
 void Session::ReceivePackets(double p_Now) {
@@ -602,6 +607,23 @@ void Session::ReceivePackets(double p_Now) {
             continue;
 
         if (m_Role == SessionRole::Host) {
+            // A try we turned away ("already two players"), its packets still coming (its Hello
+            // resent, or held up on the way): that try is over on their side (they heard no and try
+            // again with a new connection), so it is never let in after. Let in a moment after its
+            // refusal, it put us on a connection the client had dropped, and our answer reached
+            // their next try, which took our packets for its own: nothing we sent counted there
+            // again (deaths never applied: a soak session's find).
+            bool s_RefusedTry = false;
+
+            if (!m_RefusedHellos.empty()) {
+                std::erase_if(m_RefusedHellos, [&](const RefusedHello& p_Refused) { return p_Now - p_Refused.at > 30.0; });
+                uint16_t s_Seq = 0;
+                s_RefusedTry = Connection::PacketSeq(s_Buffer, static_cast<size_t>(s_Size), s_Seq) &&
+                    std::any_of(m_RefusedHellos.begin(), m_RefusedHellos.end(), [&](const RefusedHello& p_Refused) {
+                        return p_Refused.from == s_From && std::abs(static_cast<int16_t>(static_cast<uint16_t>(s_Seq - p_Refused.seq))) < 64;
+                    });
+            }
+
             // A partner we let go, still on their old connection: silent to them until they say
             // hello again (see MuteStalePeer).
             if (m_StaleUntil > p_Now && s_From == m_StaleFrom && (!m_Conn || m_Conn->Remote() == s_From)) {
@@ -620,11 +642,24 @@ void Session::ReceivePackets(double p_Now) {
             // gave up on this connection (it timed out there first, or restarted) and starts a new
             // one. Their new packets went into the old connection here, the Hello was ignored, and
             // they got "No answer from the host" every try while their tries kept the old one alive.
-            if (m_Conn && m_PeerHandshaken && s_From == m_Conn->Remote() && p_Now - m_PeerAcceptedAt > c_HandshakeTimeout &&
+            // Not the Hello this very connection began with, come again (resent, or a packet held up
+            // on the way): numbered like this connection's packets, where a new connection's are
+            // numbered far off (see NewSeqBase). Taken for a new one, the connection both games were
+            // on was dropped here only: the client went on with it, everything we sent was
+            // numbered as a new connection's and ignored there, and nothing of ours reached them
+            // again (deaths never applied: a soak session's find).
+            uint16_t s_HelloSeq = 0;
+            const bool s_OurOwnHello = m_Conn && m_Conn->HasReceived() && Connection::PacketSeq(s_Buffer, static_cast<size_t>(s_Size), s_HelloSeq) &&
+                std::abs(static_cast<int16_t>(static_cast<uint16_t>(s_HelloSeq - m_Conn->RemoteSeq()))) < static_cast<int>(Connection::kReliableWindow);
+
+            if (m_Conn && m_PeerHandshaken && s_From == m_Conn->Remote() && p_Now - m_PeerAcceptedAt > c_HandshakeTimeout && !s_OurOwnHello && !s_RefusedTry &&
                 CarriesHello(s_From, s_Buffer, static_cast<size_t>(s_Size), p_Now)) {
                 Log(LogLevel::Info, "net", "the partner started a new connection (their game reconnected): the old one goes");
                 DropPeer((m_PeerName.empty() ? std::string("Your friend") : m_PeerName) + " reconnected.");
             }
+
+            if (!m_Conn && s_RefusedTry)
+                continue;
 
             if (!m_Conn) {
                 m_Conn = std::make_unique<Connection>(s_From, NewSeqBase(p_Now));
@@ -649,7 +684,7 @@ void Session::ReceivePackets(double p_Now) {
                 // partner: a newcomer's hello takes its place.
                 const bool s_HalfOpen = !m_PeerHandshaken && CarriesHello(s_From, s_Buffer, static_cast<size_t>(s_Size), p_Now);
 
-                if (s_SamePlayer || s_HalfOpen || (p_Now - m_Conn->LastReceiveTime() > c_ReplaceSilence && p_Now >= m_PeerBusyUntil)) {
+                if (!s_RefusedTry && (s_SamePlayer || s_HalfOpen || (p_Now - m_Conn->LastReceiveTime() > c_ReplaceSilence && p_Now >= m_PeerBusyUntil))) {
                     if (s_SamePlayer)
                         Log(LogLevel::Info, "net", "%s says hello again from %s: they reconnected, the old connection goes", m_PeerName.c_str(),
                             s_From.ToString().c_str());
@@ -661,6 +696,22 @@ void Session::ReceivePackets(double p_Now) {
                 }
                 else {
                     RejectStranger(s_From, c_FullReason);
+
+                    // That try is turned away for good: they hear "already two players" and give
+                    // it up, so its next packets aren't let in either (see above), even once our
+                    // partner's old connection has gone quiet (a try let in a moment after its
+                    // refusal was one the client had dropped).
+                    if (uint16_t s_Seq = 0; Connection::PacketSeq(s_Buffer, static_cast<size_t>(s_Size), s_Seq)) {
+                        const auto s_Same = std::find_if(m_RefusedHellos.begin(), m_RefusedHellos.end(), [&](const RefusedHello& p_Refused) {
+                            return p_Refused.from == s_From && std::abs(static_cast<int16_t>(static_cast<uint16_t>(s_Seq - p_Refused.seq))) < 64;
+                        });
+
+                        if (s_Same != m_RefusedHellos.end())
+                            *s_Same = { s_From, s_Seq, p_Now };
+                        else if (m_RefusedHellos.size() < 32)
+                            m_RefusedHellos.push_back({ s_From, s_Seq, p_Now });
+                    }
+
                     continue;
                 }
             }
@@ -717,7 +768,22 @@ uint16_t Session::NewSeqBase(double p_Now) {
     s_Mix ^= s_Mix >> 31;
     s_Mix *= 0x94D049BB133111EBull;
     s_Mix ^= s_Mix >> 29;
-    return static_cast<uint16_t>(s_Mix);
+    uint16_t s_Base = static_cast<uint16_t>(s_Mix);
+
+    // Far from where the connection it replaces had got to, so the partner never takes the new
+    // one's first packets for the old one's (see the Hello check in ReceivePackets). Where the
+    // last one got to is kept past its end: a client that rejoins has dropped its connection
+    // before it picks the new one's numbers, and a pick 985 below the old one's let an old packet
+    // still on the way move the host's new connection ahead of every packet the new one sent,
+    // all of which then read as old duplicates (the client's "ready" never counted: a soak
+    // session's find).
+    const bool s_Known = m_Conn || m_HaveLastSeq;
+    const uint16_t s_Old = m_Conn ? m_Conn->NextLocalSeq() : m_LastSeqSent;
+
+    if (s_Known && std::abs(static_cast<int16_t>(static_cast<uint16_t>(s_Base - s_Old))) < 4096)
+        s_Base = static_cast<uint16_t>(s_Base + 16384);
+
+    return s_Base;
 }
 
 void Session::SendReconnectKick(const Endpoint& p_To, double p_Now) {
@@ -930,10 +996,26 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::SceneReady: {
             MsgSceneReady s_Ready;
 
+            // The host back after its own hitch: ours told again (as the host does for us below).
+            if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Ready) && s_Ready.again && s_Ready.epoch == m_Epoch && IsSynced()) {
+                m_RetellDue = true;
+                ScheduleBodyResend(p_Now);
+                break;
+            }
+
             if (m_Role == SessionRole::Host && Decode(p_Msg.payload, s_Ready)) {
                 // Not while ours is reloading too (a restart takes both out of the mission a moment).
                 if (s_Ready.epoch == 0 && m_PeerReadyEpoch != 0 && m_PeerReadyEpoch == m_Epoch && m_LocalInScene && m_World.IsInScene())
                     m_World.Notify(m_PeerName + " left the mission.");
+
+                // Back in the mission after a moment out of it (a loading hitch), maybe so short we
+                // never saw it out of sync: what we told meanwhile (deaths, where bodies lie) was
+                // dropped there on arrival. Told again (a body scenario's find).
+                if (s_Ready.again && s_Ready.epoch != 0 && s_Ready.epoch == m_Epoch) {
+                    m_RetellDue = true;
+                    ScheduleBodyResend(p_Now);
+                    break;
+                }
 
                 m_PeerReadyEpoch = s_Ready.epoch;
 
@@ -1228,7 +1310,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             MsgAlerts s_Alerts;
 
             if (Decode(p_Msg.payload, s_Alerts) && s_Alerts.epoch == m_Epoch && IsSynced()) {
-                m_World.ApplyPeerAlerts(s_Alerts.alerts);
+                m_LastPeerAlerts = s_Alerts.alerts;
+                ApplyAlerts();
 
                 if (m_Role == SessionRole::Host)
                     for (const auto& s_Alert : s_Alerts.alerts)
@@ -1254,12 +1337,16 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             // The client's game has a reason to run this one (its 47 hit it, or it is looking into
             // something only that game knows of): the client's game runs it that long (as for a
             // takedown), unless our own 47 is on it too.
+            // By sight only (see sightRange): kept apart, as the host's own sight may win.
             if (m_Role == SessionRole::Host && Decode(p_Msg.payload, s_Claim) && s_Claim.epoch == m_Epoch && IsSynced()) {
-                double& s_Until = m_ClientChasedUntil[s_Claim.id];
+                double& s_Until = (s_Claim.bySight ? m_ClientSeenUntil : m_ClientChasedUntil)[s_Claim.id];
+                const bool s_New = s_Until <= p_Now;
                 s_Until = std::max(s_Until, p_Now + std::clamp(s_Claim.tenths / 10.0, 0.5, 120.0));
                 m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
-                Log(LogLevel::Debug, "npc", "%016llx claimed by the client's game for %.1f s", static_cast<unsigned long long>(s_Claim.id),
-                    s_Claim.tenths / 10.0);
+
+                if (!s_Claim.bySight || s_New)
+                    Log(LogLevel::Debug, "npc", "%016llx claimed by the client's game for %.1f s%s", static_cast<unsigned long long>(s_Claim.id),
+                        s_Claim.tenths / 10.0, s_Claim.bySight ? " (it can see the client's 47)" : "");
             }
 
             break;
@@ -1405,7 +1492,28 @@ void Session::UpdateScene() {
     }
 }
 
+void Session::ScheduleBodyResend(double p_Now) {
+    // The client's first, the host's a moment after (with the client's already applied): told at
+    // once by both, a body one of them had moved meanwhile crossed on the way, each game took the
+    // other's old place for it, and it lay apart for good (a body scenario's find).
+    const double s_After = m_Role == SessionRole::Host ? m_Config.bodyResendHostAfter : 0.0;
+    m_BodyResendAt = p_Now + m_Config.bodyResendFirst + s_After;
+    m_BodyResendAgainAt = p_Now + m_Config.bodyResendSecond + s_After;
+}
+
 void Session::OnSyncChanged(bool p_Synced) {
+    // Back together in the same mission after a moment out of it (our own loading hitch): what the
+    // partner told meanwhile was dropped here, so they are asked to tell it again (either way: the
+    // host's word reaches the client the same way, see MsgSceneReady::again).
+    if (p_Synced && m_SyncedInEpoch == m_Epoch && m_Conn) {
+        MsgSceneReady s_Again { m_Epoch };
+        s_Again.again = true;
+        m_Conn->SendReliable(MsgType::SceneReady, Encode(s_Again));
+    }
+
+    if (p_Synced)
+        m_SyncedInEpoch = m_Epoch;
+
     if (p_Synced) {
         m_HasLocalOutfitSent = false;
         m_HasLocalSkeletonSent = false;
@@ -1422,10 +1530,9 @@ void Session::OnSyncChanged(bool p_Synced) {
         // The partner's mission may have just started over (they joined late, or again after a
         // crash): our bodies lie where they lie, theirs where those NPCs stood. Told again once
         // their game has had time to apply our deaths and knock-outs.
-        if (m_Role == SessionRole::Host) {
-            m_BodyResendAt = m_TickNow + m_Config.bodyResendFirst;
-            m_BodyResendAgainAt = m_TickNow + m_Config.bodyResendSecond;
-        }
+        // The client tells again those of its own doing: told just before its link dropped, they
+        // were lost on the way, and lay elsewhere in the host's game for good (a body scenario's find).
+        ScheduleBodyResend(m_TickNow);
 
         Log(LogLevel::Info, "sync", "together in the mission (epoch %u, %s)", m_Epoch, m_World.CurrentScene().scene.c_str());
         m_World.Notify("Co-op active: " + m_PeerName + " is in the mission with you.");
@@ -1567,7 +1674,7 @@ void Session::UpdateItems() {
         if (*s_At > 0.0 && m_TickNow >= *s_At) {
             *s_At = 0.0;
             Log(LogLevel::Info, "npc", "telling the partner where every body lies again");
-            m_World.ResendBodies();
+            m_World.ResendBodies(m_Role == SessionRole::Client);
         }
     }
 
@@ -2017,15 +2124,45 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
     }
 
     for (const auto& s_Change : p_Changes) {
+        const bool s_WasTheirs = OwnerOf(s_Change.id) != MyOwner();
         m_NpcOwner[s_Change.id] = s_Change.owner;
         m_OwnerChangedAt[s_Change.id] = m_TickNow;
 
         // Ours now: what the partner streamed is stale.
         if (s_Change.owner == MyOwner())
             m_Puppets.erase(s_Change.id);
+
+        // Come to us alert in the partner's game: it stays that alert here a while (its alert
+        // stops coming from them now that their AI doesn't run it; it went calm here at once).
+        if (m_Config.sightTuned && s_WasTheirs && s_Change.owner == MyOwner())
+            for (const auto& s_Alert : m_LastPeerAlerts)
+                if (s_Alert.id == s_Change.id && s_Alert.tension > 0)
+                    m_CarriedAlerts[s_Change.id] = { s_Alert.tension, m_TickNow + m_Config.alertCarry };
     }
 
     ReconcilePuppets();
+}
+
+void Session::ApplyAlerts() {
+    std::erase_if(m_CarriedAlerts, [&](const auto& p_Carried) { return p_Carried.second.second <= m_TickNow; });
+
+    if (m_CarriedAlerts.empty()) {
+        m_World.ApplyPeerAlerts(m_LastPeerAlerts);
+        return;
+    }
+
+    std::vector<NpcAlert> s_All = m_LastPeerAlerts;
+
+    for (const auto& [s_Id, s_Carried] : m_CarriedAlerts) {
+        const auto s_It = std::find_if(s_All.begin(), s_All.end(), [&](const NpcAlert& a) { return a.id == s_Id; });
+
+        if (s_It == s_All.end())
+            s_All.push_back({ s_Id, s_Carried.first });
+        else
+            s_It->tension = std::max(s_It->tension, s_Carried.first);
+    }
+
+    m_World.ApplyPeerAlerts(s_All);
 }
 
 bool Session::Streaming(uint64_t p_Id) const {
@@ -2084,6 +2221,11 @@ void Session::ReleasePuppets() {
     m_OwnerChangedAt.clear();
     m_NextOwnerRefresh = 0.0;
     m_ClientChasedUntil.clear();
+    m_ClientSeenUntil.clear();
+    m_LastPeerAlerts.clear();
+    m_CarriedAlerts.clear();
+    m_SeesUsUntil.clear();
+    m_SawUsLast.clear();
     m_ClaimedUntil.clear();
     m_ClaimToldUntil.clear();
     m_ContactId = 0;
@@ -2094,9 +2236,124 @@ void Session::ReleasePuppets() {
     m_World.WatchNpcPoses({});
 }
 
+bool PlayerNoticeable(const MsgPlayerState& p_State) {
+    if ((p_State.flags & PlayerFlag_Trespassing) || p_State.threat != Threat_Calm)
+        return true;
+
+    // A firearm in hand (its kind: the item's main animation set, see JoinHeld): 2 pistol,
+    // 3 revolver, 4 SMG, 5 sniper, 6 assault rifle, 7 shotgun.
+    const size_t s_Bar = p_State.heldItem.find('|');
+
+    if (s_Bar == std::string::npos)
+        return false;
+
+    const int s_Kind = std::atoi(p_State.heldItem.c_str() + s_Bar + 1);
+    return s_Kind >= 2 && s_Kind <= 7;
+}
+
+namespace {
+Vec3 RotateBy(const Quat& p_Q, const Vec3& p_V) {
+    const Vec3 s_U { p_Q.x, p_Q.y, p_Q.z };
+    const Vec3 s_C1 { s_U.y * p_V.z - s_U.z * p_V.y, s_U.z * p_V.x - s_U.x * p_V.z, s_U.x * p_V.y - s_U.y * p_V.x };
+    const Vec3 s_T = s_C1 * 2.f;
+    const Vec3 s_C2 { s_U.y * s_T.z - s_U.z * s_T.y, s_U.z * s_T.x - s_U.x * s_T.z, s_U.x * s_T.y - s_U.y * s_T.x };
+    return p_V + s_T * p_Q.w + s_C2;
+}
+}
+
+void Session::UpdateSight(double p_Now) {
+    if (p_Now < m_NextSightCheck)
+        return;
+
+    m_NextSightCheck = p_Now + m_Config.sightInterval;
+    Transform s_Local;
+
+    if (m_Config.sightRange <= 0.f || !m_World.GetLocalAvatar(s_Local))
+        return;
+
+    // Tuned: a calm player is taken over close up only; one an NPC would react to, at once.
+    const bool s_Noticeable = m_Config.sightTuned && PlayerNoticeable(m_LocalState);
+    const float s_Range = m_Config.sightTuned && !s_Noticeable ? std::min(m_Config.sightRangeCalm, m_Config.sightRange) : m_Config.sightRange;
+
+    // Alive, awake NPCs within reach and facing our 47 (or right beside it), nearest first.
+    const float s_ConeCos = std::cos(m_Config.sightCone * 3.14159265f / 180.f);
+    std::vector<std::pair<float, const NpcState*>> s_Candidates;
+
+    for (const auto& s_Npc : Npcs()) {
+        if (!s_Npc.Alive() || KnockedOut(s_Npc))
+            continue;
+
+        const Vec3 s_To = s_Local.pos - s_Npc.xf.pos;
+        const float s_Dist = Length(s_To);
+
+        if (s_Dist > s_Range)
+            continue;
+
+        if (s_Dist > m_Config.sightNear) {
+            // Characters face their local -Y.
+            const Vec3 s_Facing = RotateBy(Normalize(s_Npc.xf.rot), Vec3 { 0.f, -1.f, 0.f });
+
+            if (Dot(s_Facing, s_To) < s_ConeCos * s_Dist)
+                continue;
+        }
+
+        s_Candidates.emplace_back(s_Dist, &s_Npc);
+    }
+
+    std::sort(s_Candidates.begin(), s_Candidates.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    if (s_Candidates.size() > m_Config.sightRaysPerCheck)
+        s_Candidates.resize(m_Config.sightRaysPerCheck);
+
+    std::unordered_set<uint64_t> s_SawUs;
+
+    for (const auto& [s_Dist, s_Npc] : s_Candidates) {
+        // From its eyes to our 47's chest (z is up in the game).
+        const Vec3 s_Eyes = s_Npc->xf.pos + Vec3 { 0.f, 0.f, 1.6f };
+        const Vec3 s_Chest = s_Local.pos + Vec3 { 0.f, 0.f, 1.2f };
+
+        if (s_Dist > m_Config.sightNear && !m_World.LineOfSight(s_Eyes, s_Chest))
+            continue;
+
+        s_SawUs.insert(s_Npc->id);
+
+        // Two checks running: a glance through a doorway as it walks by isn't enough (one, for a
+        // player it would react to: theirs before its suspicion builds).
+        if (!m_SawUsLast.count(s_Npc->id) && !s_Noticeable)
+            continue;
+
+        double& s_Until = m_SeesUsUntil[s_Npc->id];
+        const bool s_New = s_Until <= p_Now;
+        const bool s_Theirs = OwnerOf(s_Npc->id) != MyOwner();
+
+        // Client: the host hears of it when it starts, and again before what it knows runs out.
+        if (m_Role == SessionRole::Client && m_Conn && (s_New || s_Until < p_Now + m_Config.sightHold * 0.5)) {
+            MsgNpcClaim s_Claim { m_Epoch, s_Npc->id, static_cast<uint16_t>(m_Config.sightHold * 10.0) };
+            s_Claim.bySight = true;
+            m_Conn->SendReliable(MsgType::NpcClaim, Encode(s_Claim));
+            s_Until = p_Now + m_Config.sightHold;
+        }
+        else if (m_Role == SessionRole::Host) {
+            s_Until = p_Now + m_Config.sightHold;
+
+            if (s_New && s_Theirs)
+                m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
+        }
+
+        if (s_New && s_Theirs)
+            Log(LogLevel::Debug, "npc", "%016llx can see our 47 (%.1f m): ours to run", static_cast<unsigned long long>(s_Npc->id), s_Dist);
+    }
+
+    m_SawUsLast = std::move(s_SawUs);
+    std::erase_if(m_SeesUsUntil, [&](const auto& p_Seen) { return p_Seen.second < p_Now - 5.0; });
+    std::erase_if(m_ClientSeenUntil, [&](const auto& p_Seen) { return p_Seen.second < p_Now - 5.0; });
+}
+
 void Session::UpdateSharedNpcs(double p_Now) {
     if (!IsSynced())
         return;
+
+    UpdateSight(p_Now);
 
     // Host: who runs what. An NPC goes to the client once the client is clearly nearer (some
     // slack, so NPCs don't flip back and forth) and comes back once it is only a little nearer, so
@@ -2133,26 +2390,78 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     continue;
                 }
 
+                const float s_ToHost = Distance(s_Local.pos, s_Npc.xf.pos);
+                const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
+                const uint8_t s_Owner = OwnerOf(s_Npc.id);
+                const auto s_HoldIt = m_OwnerChangedAt.find(s_Npc.id);
+                const bool s_Holding = s_HoldIt != m_OwnerChangedAt.end() && p_Now - s_HoldIt->second < m_Config.ownerHoldTime;
+
+                // Who it can see (see sightRange), before anything by distance: the game it can
+                // see the 47 of runs it, so that 47 can be spotted. Both: the nearer, the one who
+                // has it keeping it unless the other is sightSwitchMargin nearer (and not while it
+                // has only just changed hands).
+                {
+                    const auto s_ClientIt = m_ClientSeenUntil.find(s_Npc.id);
+                    const auto s_HostIt = m_SeesUsUntil.find(s_Npc.id);
+                    const bool s_ClientSees = s_ClientIt != m_ClientSeenUntil.end() && s_ClientIt->second > p_Now;
+                    const bool s_HostSees = s_HostIt != m_SeesUsUntil.end() && s_HostIt->second > p_Now;
+
+                    if (s_ClientSees || s_HostSees) {
+                        uint8_t s_Want = s_ClientSees ? NpcOwner_Client : NpcOwner_Host;
+
+                        if (s_ClientSees && s_HostSees) {
+                            s_Want = s_Owner;
+
+                            // Tuned: the one it would react to, if only one is such.
+                            const bool s_HostN = m_Config.sightTuned && PlayerNoticeable(m_LocalState);
+                            const bool s_ClientN = m_Config.sightTuned && m_PeerStateAt >= 0.0 && PlayerNoticeable(m_PeerState);
+
+                            if (s_HostN != s_ClientN) {
+                                s_Want = s_HostN ? NpcOwner_Host : NpcOwner_Client;
+
+                                if (s_Want != s_Owner) {
+                                    s_Changes.push_back({ s_Npc.id, s_Want });
+                                    ++m_LogCount.sightClaims;
+                                }
+
+                                continue;
+                            }
+
+                            if (!s_Holding && s_Owner == NpcOwner_Host && s_ToClient + m_Config.sightSwitchMargin < s_ToHost)
+                                s_Want = NpcOwner_Client;
+                            else if (!s_Holding && s_Owner == NpcOwner_Client && s_ToHost + m_Config.sightSwitchMargin < s_ToClient)
+                                s_Want = NpcOwner_Host;
+                        }
+
+                        if (s_Want != s_Owner) {
+                            s_Changes.push_back({ s_Npc.id, s_Want });
+                            ++m_LogCount.sightClaims;
+                        }
+
+                        continue;
+                    }
+                }
+
                 if (s_Npc.tension >= m_Config.ownerBusyTension)
                     continue;
 
                 // Changed hands a moment ago: it stays put a while (see ownerHoldTime).
-                if (const auto s_It = m_OwnerChangedAt.find(s_Npc.id);
-                    s_It != m_OwnerChangedAt.end() && p_Now - s_It->second < m_Config.ownerHoldTime)
+                if (s_Holding)
                     continue;
-
-                const float s_ToHost = Distance(s_Local.pos, s_Npc.xf.pos);
-                const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
-                const uint8_t s_Owner = OwnerOf(s_Npc.id);
 
                 // The host leads (see ownerHostKeepRange): the client only runs what is near its own
                 // 47 and away from the host's, and nearer the client by a margin.
                 const bool s_HostKeeps = s_ToHost <= m_Config.ownerHostKeepRange;
+                // Right by the client's 47 and clearly nearer it than the host's: the client's,
+                // wherever the host is (see ownerNearClaimRange), so it can see the client's 47.
+                const bool s_ClientNear = s_ToClient <= m_Config.ownerNearClaimRange && s_ToClient + m_Config.ownerHysteresis < s_ToHost;
+                const bool s_ClientStillNear = s_ToClient <= m_Config.ownerNearKeepRange && s_ToClient + 0.5f * m_Config.ownerHysteresis < s_ToHost;
 
-                if (s_Owner == NpcOwner_Host && !s_HostKeeps && s_ToClient <= m_Config.ownerClaimRange &&
-                    s_ToClient + m_Config.ownerHysteresis < s_ToHost)
+                if (s_Owner == NpcOwner_Host &&
+                    (s_ClientNear || (!s_HostKeeps && s_ToClient <= m_Config.ownerClaimRange && s_ToClient + m_Config.ownerHysteresis < s_ToHost)))
                     s_Changes.push_back({ s_Npc.id, NpcOwner_Client });
-                else if (s_Owner == NpcOwner_Client && (s_ToClient > m_Config.ownerReleaseRange || s_ToHost <= m_Config.ownerHostTakeRange))
+                else if (s_Owner == NpcOwner_Client &&
+                         (s_ToClient > m_Config.ownerReleaseRange || (s_ToHost <= m_Config.ownerHostTakeRange && !s_ClientStillNear)))
                     s_Changes.push_back({ s_Npc.id, NpcOwner_Host });
             }
 
@@ -2552,10 +2861,10 @@ void Session::FinishNpcCheck(double p_Now) {
                 s_NeedKo && m_KnownDown.count(s_Theirs.id) != 0;
 
             if ((s_NeedKill || s_NeedKo) && (s_TheyRun || s_Told)) {
-                const int s_Seen = (s_PrevDownSeen.count(s_Theirs.id) ? s_PrevDownSeen.at(s_Theirs.id) : 0) + 1;
-                s_DownSeen[s_Theirs.id] = s_Seen;
+                const int s_Checks = (s_PrevDownSeen.count(s_Theirs.id) ? s_PrevDownSeen.at(s_Theirs.id) : 0) + 1;
+                s_DownSeen[s_Theirs.id] = s_Checks;
 
-                if (s_Seen >= 2) {
+                if (s_Checks >= 2) {
                     s_DownSeen[s_Theirs.id] = 0;
                     PutDownForCheck(s_Theirs.id, s_NeedKo, p_Now);
                 }
@@ -2724,7 +3033,7 @@ void Session::LogStats(double p_Now) {
         " | npcs %zu listed, %zu ours, %zu puppets, %zu theirs without data"
         " | sent %.1f snapshots/s (%.0f npcs/s), %.1f poses/s (%.1f whole, %.0f bones each), %zu posed"
         " | got %.1f snapshots/s (%.0f npcs/s), %.1f poses/s, %u waiting for a whole one, %zu puppets posed"
-        " | %u changed hands, puppets +%u -%u (%u for no data, %u didn't stay put, %u hit by our 47) | puppet drift avg %.2f m, max %.2f m"
+        " | %u changed hands, puppets +%u -%u (%u for no data, %u didn't stay put, %u hit by our 47), %u by who they see | puppet drift avg %.2f m, max %.2f m"
         " | playback delay npcs %.0f ms, partner %.0f ms",
         IsSynced() ? "together" : "connected, not together", s_Stats.rttMs, m_MinRtt < 1e8 ? m_MinRtt : 0.0, s_Stats.pingMs, s_Stats.lossPercent,
         s_Stats.jitterMs, s_OutKbps, s_InKbps, s_Stats.reliablePending, static_cast<unsigned long long>(s_Stats.unreliableDeferred),
@@ -2734,7 +3043,7 @@ void Session::LogStats(double p_Now) {
         c.snapshotsOut / s_Span, c.npcsOut / s_Span, c.posesOut / s_Span, c.posesFullOut / s_Span,
         c.posesOut ? static_cast<double>(c.poseBonesOut) / c.posesOut : 0.0, m_PoseIds.size(),
         c.snapshotsIn / s_Span, c.npcsIn / s_Span, c.posesIn / s_Span, c.posesWaiting, s_Posed,
-        c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.unfollowing, c.claims,
+        c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.unfollowing, c.claims, c.sightClaims,
         c.driftCount ? c.driftSum / c.driftCount : 0.0, c.driftMax,
         s_DelayCount ? s_DelaySum / s_DelayCount * 1000.0 : 0.0, m_RemoteAvatar.Delay() * 1000.0);
 }

@@ -1,0 +1,805 @@
+// The plugin's game-side decisions, run here without the game: what is told of bodies (dragging,
+// dumping, putting away), the stand-in's held items, the script sync's repeat filter.
+
+#include "TestFramework.h"
+#include "coop/BodyTracker.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+using namespace coop;
+
+namespace {
+
+// One body and our 47, scanned every 0.1 s as the plugin does.
+struct BodySim {
+    BodyRecord body;
+    BodyScan scan;
+    double t = 0.0;
+    bool first = true;
+    std::vector<ItemChange> told;
+    std::vector<BodyTold> kinds;
+
+    BodySim() {
+        scan.haveLocal = true;
+        scan.local = { 1.f, 0.f, 0.f };
+    }
+
+    void Scan() {
+        const BodyTold s_Told = ScanBody(0x42, body, first, scan, t, told);
+        first = false;
+
+        if (s_Told != BodyTold::Nothing)
+            kinds.push_back(s_Told);
+    }
+
+    void Wait(double p_Seconds) {
+        for (const double s_End = t + p_Seconds; t < s_End - 1e-9;) {
+            t += 0.1;
+            Scan();
+        }
+    }
+
+    // Our 47 walks p_Metres along x at p_Speed, the body following beside it (a drag).
+    void Drag(float p_Metres, float p_Speed, bool p_Flag) {
+        scan.dragFlag = p_Flag;
+        const int s_Steps = static_cast<int>(std::ceil(p_Metres / (p_Speed * 0.1f)));
+
+        for (int i = 0; i < s_Steps; ++i) {
+            t += 0.1;
+            scan.local.x += p_Speed * 0.1f;
+            scan.xf.pos.x += p_Speed * 0.1f;
+            Scan();
+        }
+
+        scan.dragFlag = false;
+    }
+
+    size_t Count(BodyTold p_Kind) const {
+        size_t n = 0;
+
+        for (const BodyTold k : kinds)
+            n += k == p_Kind ? 1 : 0;
+
+        return n;
+    }
+};
+
+} // namespace
+
+// Knocked out where our 47 stands, it falls (moving a while), then lies: where it lies is told
+// once, nothing else.
+TEST(Bodies_FallThenRestToldOnce) {
+    BodySim s;
+    s.Scan();
+
+    for (int i = 0; i < 20; ++i) { // the fall: 2 s of sliding
+        s.t += 0.1;
+        s.scan.xf.pos.y += 0.05f;
+        s.Scan();
+    }
+
+    s.Wait(10.0);
+    CHECK(s.kinds.size() == 1 && s.Count(BodyTold::Rest) == 1);
+    CHECK(s.told.size() == 1 && (s.told[0].flags & ItemFlag_Rest) && (s.told[0].flags & ItemFlag_Body));
+}
+
+// Dragged by our 47 (the game's flag on): told as moved once it lies still where it was let go.
+TEST(Bodies_DragWithTheGamesFlagToldAsMoved) {
+    BodySim s;
+    s.Wait(6.0);  // fell and lay (rest told)
+    s.Drag(6.f, 1.2f, true);
+    s.Wait(3.0);
+    CHECK(s.Count(BodyTold::Moved) == 1);
+    CHECK(!s.told.empty() && std::fabs(s.told.back().xf.pos.x - s.scan.xf.pos.x) < 0.01f);
+    CHECK(!(s.told.back().flags & ItemFlag_BodyHidden));
+}
+
+// The same drag with the game's flag never set (players saw drags that never reached the partner):
+// seen by the body moving along beside our 47.
+TEST(Bodies_DragWithoutTheFlagSeenByMotion) {
+    BodySim s;
+    s.Wait(6.0);
+    s.Drag(6.f, 1.0f, false);
+    CHECK(BodyInOurHands(s.body, s.t));
+    s.Wait(3.0);
+    CHECK(s.Count(BodyTold::Moved) == 1);
+    CHECK(!BodyInOurHands(s.body, s.t));
+}
+
+// Dragged to a container, lying beside it a moment (told as moved), then dumped in: the dump is
+// told too (it wasn't: the partner saw it dragged there and left lying).
+TEST(Bodies_DumpAfterAMoveIsTold) {
+    BodySim s;
+    s.Wait(6.0);
+    s.Drag(5.f, 1.2f, true);
+    s.Wait(1.5); // lies by the container: told as moved
+    REQUIRE(s.Count(BodyTold::Moved) == 1);
+    s.scan.dragFlag = true; // the dump animation
+    s.Wait(1.0);
+    s.scan.dragFlag = false;
+    s.scan.hiddenFlag = true; // in the container
+    s.Wait(1.5);
+    CHECK_MSG(s.Count(BodyTold::PutAway) == 1, "put away told %zu times", s.Count(BodyTold::PutAway));
+    CHECK(s.told.back().flags & ItemFlag_BodyHidden);
+}
+
+// Dumped without the dump flag: the hidden flag comes within 15 s of the drag, still ours.
+TEST(Bodies_HiddenSoonAfterADragIsOurs) {
+    BodySim s;
+    s.Wait(6.0);
+    s.Drag(4.f, 1.2f, false);
+    s.Wait(5.0);
+    s.scan.hiddenFlag = true;
+    s.Wait(1.0);
+    CHECK(s.Count(BodyTold::PutAway) == 1);
+}
+
+// The game takes the body out right after the dump (its actor disabled, or gone): put away.
+TEST(Bodies_GoneAfterOurDumpIsPutAway) {
+    for (const BodyPresence s_Presence : { BodyPresence::Disabled, BodyPresence::Absent }) {
+        BodySim s;
+        s.Wait(6.0);
+        s.Drag(4.f, 1.2f, true);
+        s.t += 2.0;
+        CHECK(ScanUnlistedBody(0x42, s.body, s_Presence, s.t, s.told) == BodyTold::TakenOut);
+        CHECK(s.told.back().flags & ItemFlag_BodyHidden);
+        // Once only.
+        const size_t s_Was = s.told.size();
+        CHECK(ScanUnlistedBody(0x42, s.body, s_Presence, s.t + 1.0, s.told) == BodyTold::Nothing && s.told.size() == s_Was);
+    }
+}
+
+// A body nobody handled that the game takes out (pooled NPCs, a script), or one listed again: nothing.
+TEST(Bodies_GoneWithoutUsIsNothing) {
+    BodySim s;
+    s.Wait(30.0);
+    std::vector<ItemChange> s_Out;
+    CHECK(ScanUnlistedBody(0x42, s.body, BodyPresence::Absent, s.t, s_Out) == BodyTold::Nothing);
+    CHECK(ScanUnlistedBody(0x42, s.body, BodyPresence::Disabled, s.t, s_Out) == BodyTold::Nothing);
+    CHECK(s_Out.empty());
+
+    // Handled lately, but its actor is still there (another NPC's id clash): nothing.
+    BodySim s2;
+    s2.Wait(6.0);
+    s2.Drag(3.f, 1.f, true);
+    CHECK(ScanUnlistedBody(0x42, s2.body, BodyPresence::Enabled, s2.t, s_Out) == BodyTold::Nothing);
+
+    // Handled long ago (over 15 s, told as moved since): the game's own doing now.
+    s2.Wait(20.0);
+    CHECK(ScanUnlistedBody(0x42, s2.body, BodyPresence::Absent, s2.t, s_Out) == BodyTold::Nothing);
+}
+
+// A body settling by itself (physics, a slope), our 47 nowhere near: not told as moved (the
+// partner's game hid bodies nobody had touched).
+TEST(Bodies_SlidingByItselfIsNotNews) {
+    BodySim s;
+    s.scan.local = { 30.f, 0.f, 0.f };
+    s.Wait(6.0);
+
+    for (int i = 0; i < 40; ++i) { // 2 m in 4 s
+        s.t += 0.1;
+        s.scan.xf.pos.x += 0.05f;
+        s.Scan();
+    }
+
+    s.Wait(5.0);
+    CHECK(s.Count(BodyTold::Moved) == 0 && s.Count(BodyTold::PutAway) == 0);
+}
+
+// Our 47 walking past (47 moves, the body doesn't): not a drag.
+TEST(Bodies_WalkingPastIsNoDrag) {
+    BodySim s;
+    s.Wait(6.0);
+
+    for (int i = 0; i < 30; ++i) {
+        s.t += 0.1;
+        s.scan.local.x += 0.15f;
+        s.Scan();
+        CHECK(!BodyInOurHands(s.body, s.t));
+    }
+
+    CHECK(s.Count(BodyTold::Moved) == 0);
+}
+
+// Nudged (our 47 bumps it 0.4 m): seen moving beside 47, but no more than a nudge: nothing told.
+TEST(Bodies_NudgeIsNotTold) {
+    BodySim s;
+    s.Wait(6.0);
+    s.t += 0.1;
+    s.scan.xf.pos.x += 0.4f;
+    s.Scan();
+    s.Wait(3.0);
+    CHECK(s.Count(BodyTold::Moved) == 0);
+}
+
+// The partner's victim (moved here by their stream), ours being pulled to where theirs lies, or one
+// put down for the partner: none of it is ours to tell, however it moves beside our 47.
+TEST(Bodies_PartnersBodiesAreNotOurs) {
+    {
+        BodySim s;
+        s.scan.partnersHands = true;
+        s.Wait(6.0);
+        s.Drag(5.f, 1.2f, false);
+        s.Wait(3.0);
+        CHECK(s.kinds.empty());
+    }
+    {
+        BodySim s;
+        s.Wait(6.0);
+        const size_t s_Before = s.kinds.size();
+        s.scan.beingPulled = true;
+        s.Drag(5.f, 1.2f, false);
+        s.Wait(3.0);
+        CHECK(s.kinds.size() == s_Before);
+    }
+    {
+        BodySim s;
+        s.scan.downForPartner = true;
+        s.Wait(10.0);
+        CHECK(s.Count(BodyTold::Rest) == 0);
+    }
+    {
+        // Put away in the partner's game: hidden here too, never dragged here.
+        BodySim s;
+        s.Wait(6.0);
+        s.body.peerHidden = true;
+        s.body.hidden = true;
+        s.scan.hiddenFlag = true;
+        const size_t s_Before = s.kinds.size();
+        s.Drag(3.f, 1.f, false);
+        s.Wait(3.0);
+        CHECK(s.kinds.size() == s_Before);
+    }
+}
+
+// Hidden by someone else (the partner's put-away applied here, the game's own script): not told.
+TEST(Bodies_HiddenNotByUsIsNotTold) {
+    BodySim s;
+    s.Wait(30.0);
+    s.scan.hiddenFlag = true;
+    s.Wait(3.0);
+    CHECK(s.Count(BodyTold::PutAway) == 0);
+}
+
+// Left by a container 20 s, then dumped: the dump itself is our 47 handling it, so it's told.
+TEST(Bodies_LateDumpIsStillTold) {
+    BodySim s;
+    s.Wait(6.0);
+    s.Drag(4.f, 1.2f, true);
+    s.Wait(20.0);
+    s.scan.dragFlag = true;
+    s.Wait(1.0);
+    s.scan.dragFlag = false;
+    s.scan.hiddenFlag = true;
+    s.Wait(2.0);
+    CHECK(s.Count(BodyTold::PutAway) == 1);
+}
+
+// Taken out of a container again and dragged off: told as out (not hidden) where it ends up.
+TEST(Bodies_OutOfTheContainerAgain) {
+    BodySim s;
+    s.Wait(6.0);
+    s.Drag(3.f, 1.2f, true);
+    s.scan.hiddenFlag = true;
+    s.Wait(2.0);
+    REQUIRE(s.Count(BodyTold::PutAway) == 1);
+    s.scan.hiddenFlag = false;
+    s.Drag(4.f, 1.2f, true);
+    s.Wait(2.0);
+    CHECK(!s.told.empty() && !(s.told.back().flags & ItemFlag_BodyHidden));
+    CHECK(s.Count(BodyTold::Moved) >= 1);
+}
+
+// After everything is told and it lies still, scans tell nothing more (a minute of them).
+TEST(Bodies_QuietOnceTold) {
+    BodySim s;
+    s.Wait(6.0);
+    s.Drag(5.f, 1.2f, true);
+    s.Wait(3.0);
+    const size_t s_Was = s.told.size();
+    s.Wait(60.0);
+    CHECK(s.told.size() == s_Was);
+}
+
+// Many drags and dumps in a row, at random speeds, with and without the game's flag: every drag of
+// more than 1.5 m is told once it lies still, every dump once; nothing in between.
+TEST(Bodies_ManyDragsAndDumps) {
+    uint32_t s_Rand = 12345;
+    const auto Next = [&] { s_Rand = s_Rand * 1664525u + 1013904223u; return (s_Rand >> 8) / 16777216.f; };
+    int s_Expected = 0, s_Bad = 0;
+
+    for (int s_Round = 0; s_Round < 200; ++s_Round) {
+        BodySim s;
+        s.Wait(6.0);
+        const size_t s_AfterFall = s.told.size();
+        const bool s_Flag = Next() < 0.5f;
+        const float s_Metres = 2.f + Next() * 10.f;
+        const float s_Speed = 0.7f + Next() * 1.5f;
+        s.Drag(s_Metres, s_Speed, s_Flag);
+        s.Wait(1.5);
+        const bool s_Dump = Next() < 0.5f;
+
+        if (s_Dump) {
+            s.scan.dragFlag = s_Flag;
+            s.Wait(0.8);
+            s.scan.dragFlag = false;
+            s.scan.hiddenFlag = true;
+            s.Wait(2.0);
+        }
+
+        s.Wait(5.0);
+        s_Expected += 1 + (s_Dump ? 1 : 0);
+        const size_t s_New = s.told.size() - s_AfterFall;
+        const bool s_Ok = s.Count(BodyTold::Moved) == 1 && s.Count(BodyTold::PutAway) == (s_Dump ? 1u : 0u) && s_New == (s_Dump ? 2u : 1u);
+        s_Bad += s_Ok ? 0 : 1;
+    }
+
+    CHECK_MSG(s_Bad == 0, "%d of 200 drag rounds told wrong", s_Bad);
+}
+
+// ---- The stand-in's held items (coop::PlanHeldSlot) ---------------------------------------------
+
+#include "coop/HeldItems.h"
+
+#include <map>
+#include <set>
+
+namespace {
+
+// The game's side, as the plugin drives it: items it can make (with their kind), answers coming
+// a few frames later (or never), what the stand-in holds.
+struct HeldSim {
+    HeldSlot slot;
+    std::map<std::string, int> loaded;  // repository id -> kind, items this mission can make
+    std::set<std::string> neverAnswers; // asked, accepted, never made
+    int answerFrames = 6;
+    bool itemsOff = false;
+    double t = 0.0;
+
+    bool pending = false;
+    int answerIn = 0;
+    bool hasItem = false;
+    std::string holding; // what the item in hand is (made), "" none
+    int requests = 0, destroyed = 0, hides = 0, shows = 0, refused = 0, gaveUp = 0;
+
+    std::string OfKind(int p_Kind, const std::string& p_Not) const {
+        for (const auto& [s_Repo, s_Kind] : loaded)
+            if (s_Kind == p_Kind && s_Repo != p_Not)
+                return s_Repo;
+
+        return {};
+    }
+
+    void Frame(const std::string& p_Want) {
+        t += 1.0 / 60.0;
+
+        if (pending && !neverAnswers.count(slot.made) && --answerIn <= 0) {
+            pending = false; // came and attached (the plugin's FinalizeStandInPending)
+            hasItem = true;
+            holding = slot.made;
+            slot.arrived = false;
+        }
+
+        const HeldPlan s_Plan = PlanHeldSlot(slot, p_Want, hasItem, pending, t, itemsOff,
+            [this](int k, const std::string& n) { return OfKind(k, n); });
+
+        if (s_Plan.wait)
+            return;
+
+        if (s_Plan.giveUp) {
+            pending = false;
+            ++gaveUp;
+        }
+
+        hides += s_Plan.hide ? 1 : 0;
+        shows += s_Plan.show ? 1 : 0;
+
+        if (s_Plan.drop) {
+            if (hasItem)
+                ++destroyed;
+
+            hasItem = false;
+            holding.clear();
+            HeldDropped(slot);
+        }
+
+        if (s_Plan.request.empty())
+            return;
+
+        ++requests;
+
+        if (!loaded.count(s_Plan.request) && !neverAnswers.count(s_Plan.request)) {
+            ++refused;
+            HeldRefused(slot, p_Want, s_Plan.request, t);
+            return;
+        }
+
+        HeldAsked(slot, p_Want, s_Plan.request, t);
+        pending = true;
+        answerIn = answerFrames;
+    }
+
+    void Run(const std::string& p_Want, double p_Seconds) {
+        for (const double s_End = t + p_Seconds; t < s_End;)
+            Frame(p_Want);
+    }
+
+    // What the other player sees in the stand-in's hand ("" nothing).
+    std::string Seen() const { return hasItem && !slot.hidden ? holding : std::string(); }
+};
+
+const std::string c_Pistol = "AAAA-PISTOL", c_Pistol2 = "BBBB-PISTOL", c_Rifle = "CCCC-RIFLE", c_Case = "DDDD-CASE", c_Sniper = "EEEE-SNIPER";
+const int k_Pistol = 2, k_Rifle = 6, k_Case = 17, k_Sniper = 5;
+
+} // namespace
+
+TEST(Held_KindTravelsWithTheItem) {
+    std::string r;
+    int k = -1;
+    SplitHeld(JoinHeld(c_Pistol, k_Pistol), r, k);
+    CHECK(r == c_Pistol && k == k_Pistol);
+    SplitHeld(JoinHeld(c_Pistol, 0), r, k);
+    CHECK(r == c_Pistol && k == 0);
+    SplitHeld(c_Pistol, r, k); // from an older build: no kind
+    CHECK(r == c_Pistol && k == 0);
+    SplitHeld(c_Pistol + "|999", r, k);
+    CHECK(r == c_Pistol && k == 0);
+    SplitHeld("", r, k);
+    CHECK(r.empty() && k == 0);
+}
+
+// Drawn, holstered, drawn again, many times: one item made, hidden and shown, never destroyed
+// (destroyed, it was left floating, one more gun at each holster).
+TEST(Held_HolsterHidesNeverDestroys) {
+    HeldSim s;
+    s.loaded = { { c_Pistol, k_Pistol } };
+    const std::string w = JoinHeld(c_Pistol, k_Pistol);
+    s.Run(w, 0.5);
+    CHECK(s.Seen() == c_Pistol);
+
+    for (int i = 0; i < 20; ++i) {
+        s.Run("", 0.5);
+        CHECK(s.Seen().empty());
+        s.Run(w, 0.5);
+        CHECK(s.Seen() == c_Pistol);
+    }
+
+    CHECK_MSG(s.requests == 1 && s.destroyed == 0, "%d requests, %d destroyed", s.requests, s.destroyed);
+    CHECK(s.hides == 20 && s.shows == 20);
+}
+
+// A draw shows the item within a few frames of its answer (no waiting on anything else).
+TEST(Held_DrawShowsQuickly) {
+    HeldSim s;
+    s.loaded = { { c_Pistol, k_Pistol } };
+    s.Run(JoinHeld(c_Pistol, k_Pistol), 0.15);
+    CHECK(s.Seen() == c_Pistol);
+}
+
+// Swapping to another item: the first goes (destroyed while hidden would be fine too), the new one
+// comes; never two at once.
+TEST(Held_SwapReplaces) {
+    HeldSim s;
+    s.loaded = { { c_Pistol, k_Pistol }, { c_Rifle, k_Rifle } };
+    s.Run(JoinHeld(c_Pistol, k_Pistol), 0.5);
+    s.Run(JoinHeld(c_Rifle, k_Rifle), 0.5);
+    CHECK(s.Seen() == c_Rifle);
+    CHECK(s.destroyed == 1 && s.requests == 2);
+    // Holster, then draw the other one: the hidden rifle goes, the pistol comes.
+    s.Run("", 0.5);
+    s.Run(JoinHeld(c_Pistol, k_Pistol), 0.5);
+    CHECK(s.Seen() == c_Pistol && s.destroyed == 2);
+}
+
+// The partner's item isn't in this mission (their loadout, an unlock): one of its kind shows at
+// once instead; their very item is tried again every 30 s (and shown once it can be made).
+TEST(Held_ItemThisGameCantMakeShowsOneOfItsKind) {
+    HeldSim s;
+    s.loaded = { { c_Pistol2, k_Pistol }, { c_Case, k_Case } };
+    s.Run(JoinHeld(c_Pistol, k_Pistol), 0.5);
+    CHECK_MSG(s.Seen() == c_Pistol2, "seen [%s]", s.Seen().c_str());
+    s.Run(JoinHeld(c_Pistol, k_Pistol), 40.0);
+    CHECK(s.Seen() == c_Pistol2);
+    CHECK_MSG(s.requests <= 4, "%d requests in 40 s", s.requests);
+
+    // A briefcase they own and this game doesn't: a briefcase of the level's.
+    HeldSim c;
+    c.loaded = { { c_Case, k_Case } };
+    c.Run(JoinHeld("FFFF-THEIRCASE", k_Case), 0.5);
+    CHECK(c.Seen() == c_Case);
+}
+
+// Nothing of its kind anywhere (no sniper rifle in this mission): nothing in hand, and the level
+// isn't searched every frame (looked again every 2 s, their item every 30 s).
+TEST(Held_NothingOfItsKindStaysEmptyCheaply) {
+    HeldSim s;
+    s.loaded = { { c_Pistol, k_Pistol } };
+    int s_Searches = 0;
+    const std::string w = JoinHeld(c_Sniper, k_Sniper);
+
+    for (double s_End = s.t + 60.0; s.t < s_End;) {
+        s.t += 1.0 / 60.0;
+        const HeldPlan p = PlanHeldSlot(s.slot, w, false, false, s.t, false, [&](int k, const std::string& n) { ++s_Searches; return s.OfKind(k, n); });
+
+        if (!p.request.empty()) {
+            ++s.requests;
+            HeldRefused(s.slot, w, p.request, s.t);
+        }
+    }
+
+    CHECK_MSG(s_Searches <= 31 && s.requests <= 3, "%d searches, %d requests in 60 s", s_Searches, s.requests);
+}
+
+// Accepted but never made (the game kept the request): given up after 5 s, then one of its kind.
+TEST(Held_NeverAnsweredIsGivenUp) {
+    HeldSim s;
+    s.loaded = { { c_Pistol2, k_Pistol } };
+    s.neverAnswers = { c_Pistol };
+    s.Run(JoinHeld(c_Pistol, k_Pistol), 6.0);
+    CHECK(s.gaveUp == 1);
+    CHECK(s.Seen() == c_Pistol2);
+}
+
+// The partner out of sight (left the area, loading): what they hold is hidden, and shown again
+// when they're back, still the same item (nothing made again).
+TEST(Held_PartnerAwayHidesIt) {
+    HeldSim s;
+    s.loaded = { { c_Rifle, k_Rifle } };
+    const std::string w = JoinHeld(c_Rifle, k_Rifle);
+    s.Run(w, 0.5);
+    s.Run("", 5.0); // the plugin passes "" while the partner is hidden
+    CHECK(s.Seen().empty());
+    s.Run(w, 0.2);
+    CHECK(s.Seen() == c_Rifle && s.requests == 1);
+}
+
+// After a fault in the game's attach, nothing more is asked for this mission.
+TEST(Held_ItemsOffAsksNothing) {
+    HeldSim s;
+    s.loaded = { { c_Pistol, k_Pistol } };
+    s.itemsOff = true;
+    s.Run(JoinHeld(c_Pistol, k_Pistol), 5.0);
+    CHECK(s.requests == 0 && s.Seen().empty());
+}
+
+// Ten minutes of a player drawing, holstering and swapping at random (pistols, rifles, a case, a
+// sniper this game can't make, one that never comes): what is seen always matches (their item or
+// one of its kind, nothing when holstered), items are destroyed only on a swap, and requests stay few.
+static int HeldRandomRun(uint32_t p_Seed, int& p_Changes, int& p_Requests, int& p_Destroyed);
+
+TEST(Held_TenMinutesOfRandomWeaponUse) {
+    // 40 players' ten minutes, each its own random sequence and answer speed.
+    int s_Wrong = 0, s_Changes = 0, s_Requests = 0, s_Destroyed = 0;
+
+    for (uint32_t s_Seed = 1; s_Seed <= 40; ++s_Seed)
+        s_Wrong += HeldRandomRun(s_Seed, s_Changes, s_Requests, s_Destroyed);
+
+    CHECK_MSG(s_Wrong == 0, "%d of %d settled states showed the wrong thing", s_Wrong, s_Changes);
+    CHECK_MSG(s_Requests < s_Changes * 2, "%d requests for %d changes", s_Requests, s_Changes);
+    CHECK_MSG(s_Destroyed <= s_Changes, "%d destroyed for %d changes", s_Destroyed, s_Changes);
+}
+
+static int HeldRandomRun(uint32_t p_Seed, int& p_Changes, int& p_Requests, int& p_Destroyed) {
+    HeldSim s;
+    s.answerFrames = 1 + static_cast<int>(p_Seed % 20);
+    s.loaded = { { c_Pistol, k_Pistol }, { c_Pistol2, k_Pistol }, { c_Rifle, k_Rifle }, { c_Case, k_Case } };
+    s.neverAnswers = { "NEVER-PISTOL" };
+    const std::vector<std::pair<std::string, int>> s_Items = { { c_Pistol, k_Pistol }, { c_Rifle, k_Rifle }, { c_Case, k_Case },
+        { c_Sniper, k_Sniper }, { "THEIRS-PISTOL", k_Pistol }, { "NEVER-PISTOL", k_Pistol } };
+    uint32_t s_Rand = 777 + p_Seed * 7919;
+    const auto Next = [&] { s_Rand = s_Rand * 1664525u + 1013904223u; return s_Rand >> 8; };
+    int s_Wrong = 0, s_Changes = 0;
+    std::string s_Want;
+
+    while (s.t < 600.0) {
+        const uint32_t r = Next() % 10;
+
+        if (r < 4)
+            s_Want.clear(); // holster
+        else {
+            const auto& [s_Repo, s_Kind] = s_Items[Next() % s_Items.size()];
+            s_Want = JoinHeld(s_Repo, s_Kind);
+        }
+
+        ++s_Changes;
+        const double s_For = 1.0 + (Next() % 600) / 100.0;
+        s.Run(s_Want, s_For);
+
+        // Settled: what is seen fits what they hold.
+        std::string s_Repo;
+        int s_Kind = 0;
+        SplitHeld(s_Want, s_Repo, s_Kind);
+        const std::string s_Seen = s.Seen();
+        bool s_Ok;
+
+        if (s_Want.empty())
+            s_Ok = s_Seen.empty();
+        else if (s.loaded.count(s_Repo))
+            s_Ok = s_Seen == s_Repo;
+        else if (s_Repo == c_Sniper)
+            s_Ok = s_Seen.empty();
+        else
+            s_Ok = s.loaded.count(s_Seen) && s.loaded.at(s_Seen) == s_Kind; // one of its kind (or theirs once it's made)
+
+        // Something that never comes is allowed 5 s to be given up first.
+        if (!s_Ok && s_Repo == "NEVER-PISTOL" && s_For < 5.5)
+            s_Ok = true;
+
+        if (!s_Ok && std::getenv("HELD_TRACE")) std::fprintf(stderr, "t=%.1f want [%s] for %.1f s seen [%s] failedFor [%s] fbFailed [%s] retryAt %.1f req %d\n", s.t, s_Want.c_str(), s_For, s_Seen.c_str(), s.slot.failedFor.c_str(), s.slot.fallbackFailed.c_str(), s.slot.retryAt, s.requests);
+        s_Wrong += s_Ok ? 0 : 1;
+    }
+
+    p_Changes += s_Changes;
+    p_Requests += s.requests;
+    p_Destroyed += s.destroyed;
+    return s_Wrong;
+}
+
+// ---- The script sync's filter (coop::PinFilter) --------------------------------------------------
+
+#include "coop/PinFilter.h"
+
+namespace {
+
+struct PinSim {
+    PinFilter filter;
+    uint64_t now = 100000;
+    std::vector<PinFire> told;
+
+    PinVerdict Fire(uint64_t p_Key, float p_Distance, bool p_Shared = true, bool p_On = true, bool p_ValueOk = true) {
+        bool s_Note = false;
+        return filter.Fired({ p_Key, 7, 0, 0 }, now, p_Shared, p_On, p_ValueOk, p_Distance, s_Note);
+    }
+
+    void Wait(uint64_t p_Ms) {
+        for (uint64_t s_End = now + p_Ms; now < s_End;) {
+            now += 16;
+            filter.Due(now, told);
+        }
+    }
+};
+
+} // namespace
+
+// Our 47 presses a switch it stands at: told once it stays single (1.6 s).
+TEST(Pins_PressIsTold) {
+    PinSim s;
+    CHECK(s.Fire(1, 1.2f) == PinVerdict::Candidate);
+    s.Wait(1200);
+    CHECK(s.told.empty());
+    s.Wait(500);
+    CHECK(s.told.size() == 1 && s.told[0].key == 1);
+}
+
+// The level's script pulsed the painting's switch twice while loading (taken for the script's own),
+// then nothing for a while: our 47's press later is told (it never was: players pressed it in
+// both games).
+TEST(Pins_SwitchPulsedAtLoadIsSharedLater) {
+    PinSim s;
+    s.Fire(2, -1.f);
+    s.now += 300;
+    CHECK(s.Fire(2, -1.f) == PinVerdict::Repeats);
+    s.Wait(25000);
+    CHECK(s.Fire(2, 1.f) == PinVerdict::Candidate);
+    s.Wait(2000);
+    CHECK(s.told.size() == 1);
+}
+
+// A pin the script fires all the time (a prompt): never told, and not told when it stops a moment
+// and starts again (the pending one is withdrawn when it repeats).
+TEST(Pins_ScriptsOwnRepeatsNeverTold) {
+    PinSim s;
+
+    for (int i = 0; i < 300; ++i) {
+        s.Fire(3, 1.f);
+        s.Wait(100);
+    }
+
+    s.Wait(5000); // a pause shorter than 20 s
+    s.Fire(3, 1.f);
+    s.Wait(100);
+    s.Fire(3, 1.f);
+    s.Wait(2000);
+    CHECK(s.told.empty());
+    CHECK(s.filter.Repeating() == 1);
+}
+
+// Fired with our 47 elsewhere, or with no place to tell: the script's own (it fires in the
+// partner's game too).
+TEST(Pins_NotOursWhenFarOrPlaceless) {
+    PinSim s;
+    CHECK(s.Fire(4, 12.f) == PinVerdict::NotAtIt);
+    CHECK(s.Fire(5, -1.f) == PinVerdict::NoPlace);
+    CHECK(s.Fire(6, 2.f, false) == PinVerdict::NotSharedKind);
+    CHECK(s.Fire(7, 2.f, true, false) == PinVerdict::SharingOff);
+    CHECK(s.Fire(8, 2.f, true, true, false) == PinVerdict::ValueCantSend);
+    s.Wait(2000);
+    CHECK(s.told.empty());
+}
+
+// Applied for the partner: when our game's script then fires it here, it isn't told back.
+TEST(Pins_AppliedIsNotEchoed) {
+    PinSim s;
+    s.filter.Applied(9, 7, s.now);
+    CHECK(s.Fire(9, 1.f) == PinVerdict::JustDone);
+    s.Wait(1000);
+    CHECK(s.told.empty());
+    // Pressed again by our 47 later: told.
+    s.Wait(3000);
+    CHECK(s.Fire(9, 1.f) == PinVerdict::Candidate);
+    s.Wait(2000);
+    CHECK(s.told.size() == 1);
+}
+
+// Held (the press fires it twice within 1.5 s): the script's own pattern, not a press: not told.
+// Two presses 3 s apart: both told.
+TEST(Pins_TwoPressesApart) {
+    PinSim s;
+    s.Fire(10, 1.f);
+    s.Wait(3000);
+    s.Fire(10, 1.f);
+    s.Wait(2000);
+    CHECK(s.told.size() == 2);
+}
+
+// A minute in a busy level: 50 interactions the script pulses at random, 5 switches our 47
+// presses now and then. Every press is told, nothing else is.
+TEST(Pins_BusyLevel) {
+    PinSim s;
+    uint32_t r = 99;
+    const auto Next = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };
+    std::vector<uint64_t> s_Pressed;
+
+    // The script: interactions 100..149, each firing on its own beat (every 100 ms to 1 s, a little
+    // early or late each time), from the level's start.
+    std::vector<int> s_NextFire(50, 0);
+
+    for (int s_Tick = 0; s_Tick < 3750; ++s_Tick) { // 60 s at 16 ms
+        for (uint64_t k = 100; k < 150; ++k) {
+            int& s_At = s_NextFire[k - 100];
+
+            if (s_Tick >= s_At) {
+                s.Fire(k, (k % 2) ? 2.f : -1.f);
+                const int s_Period = 6 + static_cast<int>(k % 57);
+                s_At = s_Tick + s_Period * (7 + static_cast<int>(Next() % 7)) / 10;
+            }
+        }
+
+        // Our 47: one of switches 20..24, now and then (at least 2 s apart each).
+        if (s_Tick % 400 == 200) {
+            const uint64_t k = 20 + (s_Tick / 400) % 5;
+            CHECK(s.Fire(k, 1.5f) == PinVerdict::Candidate);
+            s_Pressed.push_back(k);
+        }
+
+        s.Wait(16);
+    }
+
+    s.Wait(2000);
+    size_t s_Ours = 0, s_Script = 0;
+
+    for (const auto& f : s.told)
+        (f.key >= 20 && f.key < 25 ? s_Ours : s_Script)++;
+
+    CHECK_MSG(s_Ours == s_Pressed.size() && s_Script == 0, "%zu of %zu presses told, %zu script pulses told", s_Ours, s_Pressed.size(), s_Script);
+}
+
+// Taken down and dragged off at once, mostly while still "falling" (the first 4 s): where it ends up
+// is told once it lies still, however little of the drag came after the fall (it wasn't: the body
+// lay where it fell in the partner's game whenever the drag's stream didn't get there).
+TEST(Bodies_DragRightAfterTheTakedownIsTold) {
+    BodySim s;
+    s.Scan();
+    s.t += 0.1;
+    s.Drag(4.4f, 1.2f, true); // 3.7 s of drag, 0.3 m of it past the fall time
+    s.Wait(3.0);
+    CHECK_MSG(s.Count(BodyTold::Moved) == 1 && s.Count(BodyTold::Rest) == 0, "moved %zu, rest %zu", s.Count(BodyTold::Moved), s.Count(BodyTold::Rest));
+    CHECK(!s.told.empty() && std::fabs(s.told.back().xf.pos.x - s.scan.xf.pos.x) < 0.01f);
+    // And only once.
+    s.Wait(30.0);
+    CHECK(s.Count(BodyTold::Moved) == 1);
+}

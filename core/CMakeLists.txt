@@ -9,6 +9,9 @@ if (NOT CMAKE_CXX_STANDARD)
 endif ()
 
 add_library(coop_core STATIC
+        src/BodyTracker.cpp
+        src/HeldItems.cpp
+        src/PinFilter.cpp
         src/Connection.cpp
         src/GameEvents.cpp
         src/Interpolation.cpp
@@ -77,6 +80,7 @@ if (COOP_BUILD_TESTS)
             tests/TestCore.cpp
             tests/TestGameEvents.cpp
             tests/TestSession.cpp
+            tests/TestPlugin.cpp
     )
 
     target_link_libraries(coop_tests PRIVATE coop_core)

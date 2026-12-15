@@ -18,6 +18,9 @@ namespace coop {
 
 // Everything the session needs from the game. The real implementation talks to ZHMModSDK;
 // the tests use a fake world, so the sync logic runs and is tested without the game.
+// A player an NPC that sees them would react to: trespassing, hunted or fought, or a weapon out.
+bool PlayerNoticeable(const MsgPlayerState& p_State);
+
 class IGameWorld {
 public:
     virtual ~IGameWorld() = default;
@@ -53,6 +56,10 @@ public:
     virtual bool GetLocalVictim(uint64_t& /*p_Id*/, Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
     virtual void ShowRemoteVictim(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, const Pose& /*p_Pose*/, uint8_t /*p_Flags*/) {}
     virtual void ReleaseRemoteVictim() {}
+
+    // Nothing solid between the two points (walls, doors, floors), by the game's own collision.
+    // An NPC's line of sight to our 47 (see sightRange). A world that can't tell says yes.
+    virtual bool LineOfSight(const Vec3& p_From, const Vec3& p_To) const { (void)p_From; (void)p_To; return true; }
 
     // Mission NPCs only; the partner's stand-in must not be listed.
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
@@ -98,7 +105,10 @@ public:
     // Every body here, where it lies and whether it is put away, to be told to the partner again
     // with the next item changes: a partner who (re)joined mid-mission started the mission over,
     // and its copies of our dead and knocked-out NPCs fell wherever they stood there.
-    virtual void ResendBodies() {}
+    // p_OwnOnly: only bodies of this game's own doing (killed, knocked out, dragged or put away by
+    // our 47), not those put down here for the partner (the client's, whose mission may have
+    // started over: those lie where its NPCs stood, not where the host's bodies are).
+    virtual void ResendBodies(bool p_OwnOnly) { (void)p_OwnOnly; }
     // One of the mission's targets (a contract target): its death must reach both games, whoever's
     // game runs it, or the mission can't be finished in one of them.
     virtual bool IsTarget(uint64_t /*p_Id*/) const { return false; }
@@ -138,6 +148,39 @@ struct SessionConfig {
     float ownerClaimRange = 25.f;
     float ownerReleaseRange = 36.f;
     float ownerHostTakeRange = 32.f;
+    // Near the client's 47 it is the client's even within ownerHostKeepRange of the host: an NPC
+    // only sees the 47 of the game that runs it, and with every NPC near both players the host's,
+    // the client's 47 was never spotted (a whole Dartmoor session: 111 of 111 NPCs the host's). The
+    // client runs those within ownerNearClaimRange of its 47 and ownerHysteresis nearer to it, and
+    // keeps them while within ownerNearKeepRange and still half that margin nearer.
+    float ownerNearClaimRange = 15.f;
+    float ownerNearKeepRange = 21.f;
+    // Who an NPC can see decides who runs it, whatever the distances: an NPC only reacts to the 47
+    // of the game that runs it, so one run by the other game that has our 47 in front of it (within
+    // sightRange, inside sightCone degrees either side of where it faces, or within sightNear in any
+    // direction) with nothing solid between, two checks running (sightInterval apart), is taken
+    // over for sightHold seconds (renewed while it still sees us). The game's own AI then decides
+    // whether it spots our 47 (disguise, trespassing, what 47 is doing). Seen by both players: the
+    // nearer one gets it (the one who has it keeps it unless the other is sightSwitchMargin nearer).
+    // At most sightRaysPerCheck line-of-sight tests a check, nearest first.
+    double sightInterval = 0.15;
+    float sightRange = 25.f;
+    // Who the NPCs see, tuned (version 11):
+    //  - a player doing nothing an NPC reacts to (calm, not trespassing, no weapon out) is taken
+    //    over only within sightRangeCalm (a disguise is checked up close): fewer hand-overs, fewer
+    //    sliding NPCs; one an NPC would react to, within sightRange, and on the first check that
+    //    sees them (not two in a row), so the guard is theirs before its suspicion builds;
+    //  - an NPC that sees both players goes to the one it would react to, if only one is such;
+    //  - an NPC that changes hands keeps the alert it had in the other game for alertCarry seconds
+    //    (it was reset to calm at once).
+    float sightRangeCalm = 12.f;
+    bool sightTuned = true;
+    double alertCarry = 8.0;
+    float sightCone = 70.f;
+    float sightNear = 3.f;
+    double sightHold = 10.0;
+    float sightSwitchMargin = 4.f;
+    size_t sightRaysPerCheck = 8;
     // A puppet this far from where it was put, three checks running, runs its own AI for
     // unfollowTime, doubling each time it happens again up to unfollowTimeMax. 3 m let go 41 of a
     // session's 64 puppets for being 4 to 5 m off, though the pose pins draw a puppet where the
@@ -173,6 +216,7 @@ struct SessionConfig {
     int checkKillRounds = 6;
     double bodyResendFirst = 4.0;
     double bodyResendSecond = 12.0;
+    double bodyResendHostAfter = 2.0; // the host's told this much after the client's (see ScheduleBodyResend)
     double unfollowTime = 20.0;
     double unfollowTimeMax = 160.0;
     // An NPC at this alert level or above stays with the game that runs it (2: agitated, so
@@ -339,6 +383,16 @@ private:
     void SendReconnectKick(const Endpoint& p_To, double p_Now);
     uint16_t NewSeqBase(double p_Now);
     uint64_t m_ConnCount = 0;
+    uint16_t m_LastSeqSent = 0; // where our last connection's numbering got to (see NewSeqBase)
+    bool m_HaveLastSeq = false;
+    // Host: tries turned away lately (who from, and their latest packet's number): their later
+    // packets are ignored (see ReceivePackets).
+    struct RefusedHello {
+        Endpoint from;
+        uint16_t seq = 0;
+        double at = 0.0;
+    };
+    std::vector<RefusedHello> m_RefusedHellos;
     double m_LastKickAt = -100.0;
     // The connection we last let go: its address and the number our next packet on it would have
     // carried, so "reconnect now" reads as its next packet there (see SendReconnectKick).
@@ -358,6 +412,10 @@ private:
     void UpdateItems();
     // Shared NPCs: ownership (host), sending ours, playing the partner's.
     void UpdateSharedNpcs(double p_Now);
+    // Which of the NPCs the other game runs can see our 47 (see sightRange): taken over.
+    void UpdateSight(double p_Now);
+    // Our bodies told again soon (see bodyResendFirst), the host's after the client's.
+    void ScheduleBodyResend(double p_Now);
     void SetOwners(const std::vector<NpcOwnership>& p_Changes);
     void ReconcilePuppets();
     bool Streaming(uint64_t p_Id) const; // the partner's positions for this NPC are arriving
@@ -397,6 +455,7 @@ private:
         uint32_t posesFullOut = 0, poseBonesOut = 0, posesWaiting = 0; // waiting: changes for a pose we hadn't got
         uint32_t unfollowing = 0; // puppets that didn't stay where they were put, given their AI back
         uint32_t claims = 0;      // NPCs our 47 hit, taken over from the partner's game
+        uint32_t sightClaims = 0; // NPCs that could see our 47, taken over from the partner's game
         uint32_t ownerChanges = 0, puppetsOn = 0, puppetsOff = 0, staleReleased = 0;
         // How far puppets had got from where we last put them (their legs keep walking).
         double driftSum = 0.0;
@@ -663,6 +722,22 @@ private:
     // Host: NPCs the client's game says are after the client's 47 (hunting, arresting, fighting),
     // and until when (the client sends its alerts a few times a second).
     std::unordered_map<uint64_t, double> m_ClientChasedUntil;
+    // Sight (see sightRange): when the next check is, the NPCs that saw our 47 at the last one,
+    // until when each sees it (host: our 47, kept apart from claims, which win over the client's;
+    // client: a claim the host hears of as usual), and which of the client's claims are by sight
+    // (host: those give way to the host's sight when the host is nearer).
+    // The epoch we were last together in (back in it after a hitch: the partner is asked to tell
+    // everything again, see MsgSceneReady::again).
+    uint32_t m_SyncedInEpoch = 0;
+    double m_NextSightCheck = 0.0;
+    std::unordered_set<uint64_t> m_SawUsLast;
+    std::unordered_map<uint64_t, double> m_SeesUsUntil;
+    std::unordered_map<uint64_t, double> m_ClientSeenUntil;
+    // The partner's alerts as last received, and those of NPCs that came to us from the partner,
+    // held a while after (see alertCarry): id -> (tension, until).
+    std::vector<NpcAlert> m_LastPeerAlerts;
+    std::unordered_map<uint64_t, std::pair<uint8_t, double>> m_CarriedAlerts;
+    void ApplyAlerts();
     // The NPC our 47 is in contact with (fighting, choking, subduing), standing, and until when:
     // it must be run by our own game. On the client it was a puppet whose AI the partner's game
     // ran, and fists went through it without a reaction. The host keeps its own; a client's is

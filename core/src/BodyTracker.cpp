@@ -1,0 +1,105 @@
+#include "coop/BodyTracker.h"
+
+namespace coop {
+
+bool BodyInOurHands(const BodyRecord& p_Body, double p_Now) {
+    return p_Now - p_Body.dragSeenAt < BodyTuning::dragHold;
+}
+
+bool PeerBodyIsStale(const BodyRecord& p_Body, uint8_t p_Flags, double p_Now) {
+    return (p_Flags & ItemFlag_Again) && (BodyInOurHands(p_Body, p_Now) || p_Now - p_Body.handledAt < BodyTuning::oursIsNewer);
+}
+
+BodyTold ScanBody(uint64_t p_Id, BodyRecord& p_Body, bool p_New, const BodyScan& p_Scan, double p_Now, std::vector<ItemChange>& p_Out) {
+    using namespace BodyTuning;
+    const Vec3 s_Pos = p_Scan.xf.pos;
+
+    if (p_New) {
+        p_Body.downAt = p_Now;
+        p_Body.hidden = p_Scan.hiddenFlag;
+    }
+
+    // In our 47's hands: the game's drag and dump flags, or a body done falling that moves along
+    // right beside our 47 (a drag, whatever the flag says: players saw drags that never reached
+    // the partner, and the body slid there by itself afterwards).
+    if (p_Scan.dragFlag && !p_Scan.partnersHands)
+        p_Body.dragSeenAt = p_Now;
+    else if (p_Body.scanKnown && p_Scan.haveLocal && !p_Scan.partnersHands && !p_Body.peerHidden && !p_Scan.beingPulled &&
+             p_Now - p_Body.downAt > fallTime && p_Now > p_Body.scanAt && Distance(s_Pos, p_Scan.local) < dragReach &&
+             Distance(s_Pos, p_Body.scanPos) / static_cast<float>(p_Now - p_Body.scanAt) > dragSpeed)
+        p_Body.dragSeenAt = p_Now;
+
+    p_Body.scanPos = s_Pos;
+    p_Body.scanAt = p_Now;
+    p_Body.scanKnown = true;
+    const bool s_OurDrag = BodyInOurHands(p_Body, p_Now);
+
+    // In our 47's hands (even right after the takedown).
+    if (s_OurDrag) {
+        p_Body.handled = true;
+        p_Body.handledAt = p_Now;
+    }
+
+    // Where it fell, in each game its own way (a fall takes a few seconds): nothing to tell. The
+    // partner's victim moves with their stream.
+    if (p_Now - p_Body.downAt < fallTime || p_Scan.partnersHands) {
+        p_Body.agreed = p_Body.last = s_Pos;
+        p_Body.stillSince = p_Now;
+        return BodyTold::Nothing;
+    }
+
+    if (Distance(s_Pos, p_Body.last) > moving) {
+        p_Body.last = s_Pos;
+        p_Body.stillSince = p_Now;
+    }
+
+    if (s_OurDrag)
+        return BodyTold::Nothing;
+
+    // Where it came to lie, once, when it fell in our game (not one we put down for the partner):
+    // theirs fell its own way, and may lie somewhere else (down stairs, say).
+    if (!p_Body.restTold && !p_Body.placeTold && !p_Body.handled && !p_Body.hidden && !p_Scan.downForPartner && !p_Scan.beingPulled &&
+        p_Now - p_Body.stillSince > restStill) {
+        p_Body.restTold = p_Body.placeTold = true;
+        p_Out.push_back({ p_Id, static_cast<uint8_t>(ItemFlag_Body | ItemFlag_Rest), p_Scan.xf });
+        return BodyTold::Rest;
+    }
+
+    // Dragged or dumped by our 47, more than a nudge, and at rest for a moment. A body sliding or
+    // settling by itself (each game's physics its own way) isn't news: told as moved, the partner's
+    // game hid it, and players saw bodies vanish that nobody had touched.
+    // Handled and never told where it lies (dragged off right after the takedown, mostly while it
+    // was still "falling"): told whatever the distance, once, or it lay where it fell in the
+    // partner's game if the drag's stream didn't get there (a body scenario's find).
+    const bool s_Moved = p_Body.handled && (Distance(s_Pos, p_Body.agreed) > movedFar || !p_Body.placeTold) && p_Now - p_Body.stillSince > movedStill;
+
+    // Put away (or out again) only counts when our 47 did it, as for a move: lately (it may have
+    // been told as moved on the way, lying by the container a moment before the dump).
+    const bool s_OursLately = p_Body.handled || p_Now - p_Body.handledAt < handledLately;
+
+    if ((p_Scan.hiddenFlag == p_Body.hidden || !s_OursLately) && !s_Moved)
+        return BodyTold::Nothing;
+
+    p_Body.hidden = p_Scan.hiddenFlag;
+    p_Body.agreed = s_Pos;
+    p_Body.handled = false;
+    p_Body.placeTold = true;
+    p_Out.push_back({ p_Id, static_cast<uint8_t>(ItemFlag_Body | (p_Scan.hiddenFlag ? ItemFlag_BodyHidden : 0)), p_Scan.xf });
+    return p_Scan.hiddenFlag ? BodyTold::PutAway : BodyTold::Moved;
+}
+
+BodyTold ScanUnlistedBody(uint64_t p_Id, BodyRecord& p_Body, BodyPresence p_Presence, double p_Now, std::vector<ItemChange>& p_Out) {
+    // Only right after our 47 had it (the game takes bodies out for other reasons too): taken out of
+    // the mission (disabled), or gone from the game's actors altogether, after our 47 put it away.
+    if (p_Body.gone || p_Body.hidden || !(p_Body.handled || p_Now - p_Body.handledAt < BodyTuning::handledLately) ||
+        p_Presence == BodyPresence::Enabled)
+        return BodyTold::Nothing;
+
+    p_Body.gone = p_Body.hidden = p_Body.placeTold = true;
+    Transform s_Where;
+    s_Where.pos = p_Body.agreed;
+    p_Out.push_back({ p_Id, static_cast<uint8_t>(ItemFlag_Body | ItemFlag_BodyHidden), s_Where });
+    return BodyTold::TakenOut;
+}
+
+} // namespace coop

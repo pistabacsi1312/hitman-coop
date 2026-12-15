@@ -943,3 +943,133 @@ TEST(Connection_BigJumpAfterAQuietSpellIsTaken) {
 
     CHECK_MSG(s_Got, "after a quiet spell, the peer's packets were taken for strays");
 }
+
+// A claim by sight carries one byte more; a plain claim reads (and is sent) exactly as before.
+TEST(Protocol_NpcClaimBySight) {
+    MsgNpcClaim s_Plain { 7, 0x1234, 30 };
+    const auto s_PlainBytes = Encode(s_Plain);
+    CHECK(s_PlainBytes.size() == 14);
+    MsgNpcClaim s_Read;
+    CHECK(Decode(s_PlainBytes, s_Read) && s_Read.id == 0x1234 && !s_Read.bySight);
+
+    MsgNpcClaim s_Seen { 7, 0x1234, 100 };
+    s_Seen.bySight = true;
+    const auto s_SeenBytes = Encode(s_Seen);
+    CHECK(s_SeenBytes.size() == 15);
+    MsgNpcClaim s_Read2;
+    CHECK(Decode(s_SeenBytes, s_Read2) && s_Read2.bySight && s_Read2.tenths == 100);
+}
+
+// A joining client takes only the host's answers to its own packets: the host's packets on a
+// connection made for an earlier try from the same address are turned away; a refusal (a host
+// connection that has heard nothing) and the real answer are taken.
+TEST(Connection_JoinerTakesOnlyAnswersToItsOwnPackets) {
+    const Endpoint c_Host { 0x0A000001, 47047 }, c_Client { 0x0A000002, 50000 };
+    std::vector<std::vector<uint8_t>> s_Out;
+
+    // The host's connection for an earlier try (numbered 30000 there), which got that try's hello.
+    Connection s_OldTry(c_Host, 30000), s_HostForOld(c_Client, 9000);
+    s_OldTry.SendReliable(MsgType::Hello, { 1 });
+    s_OldTry.Flush(0.0, s_Out);
+    REQUIRE(s_HostForOld.Receive(s_Out[0].data(), s_Out[0].size(), 0.0));
+    s_Out.clear();
+
+    // This try, numbered elsewhere, says hello.
+    Connection s_Try(c_Host, 1000);
+    s_Try.RequireAnswer();
+    s_Try.SendReliable(MsgType::Hello, { 2 });
+    s_Try.Flush(0.1, s_Out);
+    const auto s_TryHello = s_Out[0];
+    s_Out.clear();
+
+    // The old host connection's welcome reaches this try: not taken.
+    s_HostForOld.SendReliable(MsgType::Welcome, { 3 });
+    s_HostForOld.Flush(0.2, s_Out);
+    CHECK(!s_Try.Receive(s_Out[0].data(), s_Out[0].size(), 0.2));
+    CHECK(!s_Try.HasReceived());
+    s_Out.clear();
+
+    // A refusal from a connection made just to send it: taken.
+    {
+        Connection s_Refuse(c_Client);
+        s_Refuse.SendReliable(MsgType::Reject, { 4 });
+        s_Refuse.Flush(0.25, s_Out);
+        Connection s_Probe(c_Host, 1000);
+        s_Probe.RequireAnswer();
+        CHECK(s_Probe.Receive(s_Out[0].data(), s_Out[0].size(), 0.25));
+        s_Out.clear();
+    }
+
+    // The host's connection for this try (it got this try's hello): its welcome is taken.
+    Connection s_HostForTry(c_Client, 20000);
+    REQUIRE(s_HostForTry.Receive(s_TryHello.data(), s_TryHello.size(), 0.3));
+    s_HostForTry.SendReliable(MsgType::Welcome, { 5 });
+    s_HostForTry.Flush(0.3, s_Out);
+    CHECK(s_Try.Receive(s_Out[0].data(), s_Out[0].size(), 0.3));
+    Message s_Msg;
+    CHECK(s_Try.PopMessage(s_Msg) && s_Msg.type == MsgType::Welcome);
+}
+
+// "Back again" on a scene-ready rides as one more byte; a plain one reads as before.
+TEST(Protocol_SceneReadyAgain) {
+    MsgSceneReady s_Plain { 5 };
+    CHECK(Encode(s_Plain).size() == 4);
+    MsgSceneReady s_Read;
+    CHECK(Decode(Encode(s_Plain), s_Read) && s_Read.epoch == 5 && !s_Read.again);
+    MsgSceneReady s_Again { 5 };
+    s_Again.again = true;
+    CHECK(Encode(s_Again).size() == 5);
+    CHECK(Decode(Encode(s_Again), s_Read) && s_Read.epoch == 5 && s_Read.again);
+}
+
+// A connection takes no packet that answers one of ours it never sent: an old connection's
+// packet from the same address, still on its way when the partner's new one began. Taken, it
+// moved the count past every packet of the new one, which all read as old from then on.
+TEST(Connection_TakesNoPacketAnsweringNumbersItNeverSent) {
+    const Endpoint c_Host { 0x0A000001, 47047 }, c_Client { 0x0A000002, 50000 };
+    std::vector<std::vector<uint8_t>> s_Out;
+
+    // The old pair, a while into their connection.
+    Connection s_OldClient(c_Host, 25000), s_OldHost(c_Client, 39000);
+    for (int i = 0; i < 40; ++i) {
+        s_OldClient.SendUnreliable(MsgType::Pose, { 1 });
+        s_OldClient.Flush(i * 0.05, s_Out);
+        for (auto& p : s_Out) s_OldHost.Receive(p.data(), p.size(), i * 0.05);
+        s_Out.clear();
+        s_OldHost.SendUnreliable(MsgType::Pose, { 2 });
+        s_OldHost.Flush(i * 0.05, s_Out);
+        for (auto& p : s_Out) s_OldClient.Receive(p.data(), p.size(), i * 0.05);
+        s_Out.clear();
+    }
+
+    // The old client's last packet, held up on the way.
+    s_OldClient.SendUnreliable(MsgType::Pose, { 3 });
+    s_OldClient.Flush(2.0, s_Out);
+    const auto s_Late = s_Out[0];
+    s_Out.clear();
+
+    // The client's new connection, numbered just below the old one, says hello; the host's new
+    // connection takes it and answers.
+    Connection s_Client(c_Host, 24990), s_Host(c_Client, 44000);
+    s_Client.RequireAnswer();
+    s_Client.SendReliable(MsgType::Hello, { 4 });
+    s_Client.Flush(2.1, s_Out);
+    REQUIRE(s_Host.Receive(s_Out[0].data(), s_Out[0].size(), 2.1));
+    s_Out.clear();
+    s_Host.SendReliable(MsgType::Welcome, { 5 });
+    s_Host.Flush(2.1, s_Out);
+    REQUIRE(s_Client.Receive(s_Out[0].data(), s_Out[0].size(), 2.15));
+    s_Out.clear();
+
+    // The old packet comes: not taken.
+    CHECK(!s_Host.Receive(s_Late.data(), s_Late.size(), 2.2));
+
+    // The new connection's next message still counts.
+    s_Client.SendReliable(MsgType::SceneReady, { 6 });
+    s_Client.Flush(2.25, s_Out);
+    for (auto& p : s_Out) CHECK(s_Host.Receive(p.data(), p.size(), 2.3));
+    Message s_Msg;
+    bool s_Ready = false;
+    while (s_Host.PopMessage(s_Msg)) s_Ready |= s_Msg.type == MsgType::SceneReady;
+    CHECK(s_Ready);
+}
