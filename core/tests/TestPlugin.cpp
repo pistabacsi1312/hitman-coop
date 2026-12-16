@@ -721,6 +721,18 @@ TEST(Pins_NotOursWhenFarOrPlaceless) {
     CHECK(s.told.empty());
 }
 
+// A camera target (Dubai's window controls) is scanned from across the room: our doing within 40 m,
+// where a switch must be within 4 m. The scan fires its pin once; it's told, and only once.
+TEST(Pins_CameraScanFromAfarIsTold) {
+    PinSim s;
+    bool s_Note = false;
+    CHECK(s.filter.Fired({ 20, 7, 0, 0 }, s.now, true, true, true, 18.f, s_Note, PinTuning::cameraReach) == PinVerdict::Candidate);
+    CHECK(s.filter.Fired({ 21, 7, 0, 0 }, s.now, true, true, true, 18.f, s_Note) == PinVerdict::NotAtIt);  // a switch: too far
+    CHECK(s.filter.Fired({ 22, 7, 0, 0 }, s.now, true, true, true, 55.f, s_Note, PinTuning::cameraReach) == PinVerdict::NotAtIt);
+    s.Wait(2000);
+    CHECK(s.told.size() == 1 && s.told[0].key == 20);
+}
+
 // Applied for the partner: when our game's script then fires it here, it isn't told back.
 TEST(Pins_AppliedIsNotEchoed) {
     PinSim s;

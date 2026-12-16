@@ -187,7 +187,8 @@ void WorldScript::OnOutputPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, 
     {
         std::lock_guard s_Lock(g_FiredMutex);
         s_Verdict = g_PinFilter.Fired({ s_Entry.key, p_Pin, static_cast<int>(p_Kind), p_Bits }, s_Now, s_Entry.shared,
-            g_Shared.load(std::memory_order_relaxed), p_Kind != Value_Other, s_Distance, s_Note);
+            g_Shared.load(std::memory_order_relaxed), p_Kind != Value_Other, s_Distance, s_Note,
+            s_Entry.reach > 0.f ? s_Entry.reach : coop::PinTuning::reach);
     }
 
     const char* s_Why = "will be told to the partner if it stays single";

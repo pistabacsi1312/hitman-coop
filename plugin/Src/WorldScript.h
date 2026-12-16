@@ -27,6 +27,7 @@ struct Watched {
     bool shared = false;     // of a kind that is told to the partner
     bool hasPos = false;
     float pos[3] {};
+    float reach = 0.f;       // our 47 within this of it: our doing (0: the usual few metres)
     char name[40] {};
 };
 

@@ -91,6 +91,20 @@ std::string HitmanCoop::ModsFolder() {
     return s_Dir + "mods\\";
 }
 
+std::string HitmanCoop::LogFolder() {
+    std::string s_Folder = std::string(GetSetting("log", "folder", "").c_str());
+
+    if (s_Folder.empty())
+        return ModsFolder();
+
+    if (s_Folder.back() != '\\' && s_Folder.back() != '/')
+        s_Folder += '\\';
+
+    std::error_code s_Error;
+    std::filesystem::create_directories(s_Folder, s_Error);
+    return std::filesystem::is_directory(s_Folder, s_Error) ? s_Folder : ModsFolder();
+}
+
 void HitmanCoop::AppendLog(const std::string& p_Line) {
     CoopLog::Tagged(coop::LogLevel::Info, p_Line);
 }
@@ -175,7 +189,7 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
     std::snprintf(s_Stamp, sizeof(s_Stamp), "%04u%02u%02u-%02u%02u%02u", s_Time.wYear, s_Time.wMonth, s_Time.wDay, s_Time.wHour, s_Time.wMinute,
         s_Time.wSecond);
 
-    const std::string s_Mods = ModsFolder();
+    const std::string s_Mods = LogFolder();
     const fs::path s_Root = fs::path(s_Mods) / "HitmanCoop-reports";
     const fs::path s_Folder = s_Root / ("report-" + std::string(s_Stamp));
     std::error_code s_Error;
@@ -219,7 +233,7 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
 
     // What the setup did (Retail\HitmanCoop-install.log): install trouble (an antivirus taking the
     // mod loader, the wrong build) shows there, not in the mod's own log.
-    if (std::ifstream s_In(fs::path(s_Mods).parent_path().parent_path() / "HitmanCoop-install.log"); s_In) {
+    if (std::ifstream s_In(fs::path(ModsFolder()).parent_path().parent_path() / "HitmanCoop-install.log"); s_In) {
         std::ofstream s_Out(s_Folder / "HitmanCoop-install.log");
         std::string s_Line;
 
@@ -325,7 +339,7 @@ void HitmanCoop::Init() {
     // game's mods folder for a bug report. The last session's log, and its crash report if it had
     // one, are kept. A report older than that session's last log line is from an earlier session:
     // kept, not told.
-    const std::string s_Dir = ModsFolder();
+    const std::string s_Dir = LogFolder();
     m_LogPath = s_Dir + "HitmanCoop.log";
     std::error_code s_Error;
     const std::string s_Crash = s_Dir + "HitmanCoop-crash.txt";

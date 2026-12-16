@@ -36,6 +36,7 @@ constexpr uint64_t singleForMs = 1600;    // a candidate is told once it stayed 
 constexpr uint64_t toldQuietMs = 400;     // just told: not again this soon (a hold fires it again)
 constexpr uint64_t appliedQuietMs = 3000; // just applied for the partner: not told back
 constexpr float reach = 4.f;              // our 47 within this of its place: its doing
+constexpr float cameraReach = 40.f;       // a camera target (scanned from afar): within this
 constexpr size_t maxPending = 64;
 }
 
@@ -43,7 +44,9 @@ class PinFilter {
 public:
     // A pin fired in our game. p_Distance: our 47 from its place, below 0 if it has none.
     // p_Note: whether it is worth a line in the flight recorder (a repeating pin: its first three).
-    PinVerdict Fired(const PinFire& p_Fire, uint64_t p_NowMs, bool p_SharedKind, bool p_SharingOn, bool p_ValueOk, float p_Distance, bool& p_Note);
+    // p_Reach: how close our 47 must be for it to be our doing (further for what the camera scans).
+    PinVerdict Fired(const PinFire& p_Fire, uint64_t p_NowMs, bool p_SharedKind, bool p_SharingOn, bool p_ValueOk, float p_Distance, bool& p_Note,
+        float p_Reach = PinTuning::reach);
     // Candidates that stayed single, to tell now.
     void Due(uint64_t p_NowMs, std::vector<PinFire>& p_Out);
     // Applied for the partner: not told back when it fires here.

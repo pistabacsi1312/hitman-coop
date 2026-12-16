@@ -48,6 +48,9 @@ public:
 
 private:
     static std::string ModsFolder();
+    // Where the log, crash reports and bug reports go: [log] folder (the split-screen handler gives each
+    // copy its own in the game's mods folder, so they outlive the copy's folder), else the mods folder.
+    std::string LogFolder();
     // A "category: text" line at info level (see Log.h).
     void AppendLog(const std::string& p_Line);
     std::string m_LogPath;

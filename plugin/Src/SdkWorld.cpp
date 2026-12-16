@@ -10,6 +10,7 @@
 #include "BoneProbe.h"
 
 #include "coop/GameEvents.h"
+#include "coop/PinFilter.h"
 #include "coop/Math.h"
 
 #include <algorithm>
@@ -5907,6 +5908,11 @@ void SdkWorld::FindDoors() {
 
     const STypeID* s_Single = (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5SingleDoor2"));
     const STypeID* s_Double = (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5DoubleDoor2"));
+    // What the camera scans to set something off (Dubai's window controls, safes, panels): not an
+    // interaction with a prompt, so not in the action manager's list. Scanned in one game, it did
+    // nothing in the other (found in split-screen: the window opened for the player who scanned).
+    const STypeID* s_Hackable = (*Globals::TypeRegistry)->GetTypeID(ZString("ZPhotoModeHackableEntity"));
+    size_t s_Hackables = 0;
 
     // The level's items, and the spawners that made them: their places in the scene key the items.
     std::unordered_map<const void*, std::vector<std::pair<const void*, uint64_t>>> s_BySpawner; // spawner -> (item, own id)
@@ -6016,6 +6022,26 @@ void SdkWorld::FindDoors() {
             s_Watch.push_back(s_It->second);
             m_ScriptRefs[s_It->second.key] = p_Ref;
         }
+        else if (s_Hackable && s_It == s_Actions.end() && s_Watch.size() < 16384 && p_Ref.QueryInterface(s_Hackable)) {
+            WorldScript::Watched s_Target;
+            s_Target.object = p_Ref.m_pObj;
+            s_Target.key = Mix(p_Key, 0xAC71) | 1;
+            s_Target.shared = true;
+            s_Target.reach = coop::PinTuning::cameraReach;
+            strncpy_s(s_Target.name, "camera target", _TRUNCATE);
+
+            if (const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>()) {
+                const SMatrix s_World = s_Spatial->GetObjectToWorldMatrix();
+                s_Target.pos[0] = s_World.Trans.x;
+                s_Target.pos[1] = s_World.Trans.y;
+                s_Target.pos[2] = s_World.Trans.z;
+                s_Target.hasPos = std::fabs(s_World.Trans.x) + std::fabs(s_World.Trans.y) + std::fabs(s_World.Trans.z) > 0.01f;
+            }
+
+            s_Watch.push_back(s_Target);
+            m_ScriptRefs[s_Target.key] = p_Ref;
+            ++s_Hackables;
+        }
 
         if (const auto s_It = s_BySpawner.find(p_Ref.m_pObj); s_It != s_BySpawner.end()) {
             for (const auto& [s_Object, s_OwnId] : s_It->second) {
@@ -6049,8 +6075,9 @@ void SdkWorld::FindDoors() {
             s_Shared += s_Watched.shared ? 1 : 0;
 
         if (m_Trace)
-            m_Trace("script: " + std::to_string(s_Watch.size()) + " of the level's " + std::to_string(s_Actions.size()) +
-                " interactions found in the scene, " + std::to_string(s_Shared) + " of a kind that is shared with the partner");
+            m_Trace("script: " + std::to_string(s_Watch.size() - s_Hackables) + " of the level's " + std::to_string(s_Actions.size()) +
+                " interactions found in the scene, " + std::to_string(s_Shared) + " of a kind that is shared with the partner (" +
+                std::to_string(s_Hackables) + " camera targets among them)" + (s_Hackable ? "" : "; the camera target type isn't in this game"));
     }
 
     WorldScript::SetWatched(std::move(s_Watch));

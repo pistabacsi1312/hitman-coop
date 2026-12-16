@@ -4,7 +4,8 @@
 
 namespace coop {
 
-PinVerdict PinFilter::Fired(const PinFire& p_Fire, uint64_t p_NowMs, bool p_SharedKind, bool p_SharingOn, bool p_ValueOk, float p_Distance, bool& p_Note) {
+PinVerdict PinFilter::Fired(const PinFire& p_Fire, uint64_t p_NowMs, bool p_SharedKind, bool p_SharingOn, bool p_ValueOk, float p_Distance, bool& p_Note,
+    float p_Reach) {
     using namespace PinTuning;
     const uint64_t s_Key = KeyOf(p_Fire.key, p_Fire.pin);
     Seen& s_Seen = m_Seen[s_Key];
@@ -46,7 +47,7 @@ PinVerdict PinFilter::Fired(const PinFire& p_Fire, uint64_t p_NowMs, bool p_Shar
     if (p_Distance < 0.f)
         return PinVerdict::NoPlace;
 
-    if (p_Distance > reach)
+    if (p_Distance > p_Reach)
         return PinVerdict::NotAtIt;
 
     if (const auto s_It = m_QuietUntil.find(s_Key); s_It != m_QuietUntil.end() && p_NowMs < s_It->second)
