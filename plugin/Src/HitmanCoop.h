@@ -21,6 +21,7 @@ class ZTemplateEntityFactory;
 #include "SdkWorld.h"
 #include "TestChannel.h"
 #include "Updater.h"
+#include "coop/AutoSession.h"
 #include "coop/GameEvents.h"
 #include "coop/RelaySocket.h"
 #include "coop/Session.h"
@@ -269,6 +270,12 @@ private:
     double m_ReconnectAt = 0.0;
     bool m_Reconnecting = false;
 
+    // Split-screen (two copies on one PC, Nucleus Co-op): host or join by ourselves.
+    // [splitscreen] mode = host | join, address = where the hosting copy is (127.0.0.1:<port>).
+    coop::AutoSession m_AutoSession;
+    std::string m_AutoAddress;
+    void UpdateAutoSession(double p_Now);
+
     // Render thread: the HUD, the partner's name tag and marks drawn over the game.
     void DrawHud(const coop::SessionStatus& p_Status, bool p_InMission, const SdkWorld::Overlay& p_Overlay, bool p_Reconnecting);
     void DrawOverlay(const SdkWorld::Overlay& p_Overlay, const coop::SessionStatus& p_Status);
@@ -363,6 +370,7 @@ private:
         std::string name;
         std::string relay;     // co-op server, empty for none
         int value = 0;         // signal: which
+        bool automatic = false; // made by the mod itself (reconnect, split-screen), not the player
     };
 
     std::mutex m_CommandMutex;

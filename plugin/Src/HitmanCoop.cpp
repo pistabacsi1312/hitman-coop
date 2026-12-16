@@ -595,6 +595,17 @@ void HitmanCoop::LoadSettings() {
     if (m_LocalBubble > 7.99f && m_LocalBubble < 8.01f)
         m_LocalBubble = 25.f;
 
+    // Split-screen: set by the Nucleus Co-op handler for each copy (never by the co-op window).
+    {
+        const coop::AutoMode s_Mode = coop::ParseAutoMode(std::string(GetSetting("splitscreen", "mode", "").c_str()));
+        const std::string s_Where = std::string(GetSetting("splitscreen", "address", "").c_str());
+        m_AutoAddress = s_Where.empty() ? "127.0.0.1:" + std::to_string(m_Port) : s_Where;
+
+        // Read again with the rest of the settings: keep what it has done unless the mode changed.
+        if (s_Mode != m_AutoSession.Mode())
+            m_AutoSession = coop::AutoSession(s_Mode);
+    }
+
     m_AutoUpdate = GetSettingBool("general", "auto_update", true);
     m_AnyGameVersion = GetSettingBool("general", "any_game_version", false);
 
@@ -1147,7 +1158,47 @@ void HitmanCoop::UpdateReconnect(double p_Now) {
     if (p_Now >= m_ReconnectAt) {
         ++m_ReconnectAttempt;
         m_ReconnectAt = 0.0;
-        PushCommand({ Command::Kind::Join, m_LastJoin->address, 0, m_LastJoin->name, m_LastJoin->relay });
+        PushCommand({ Command::Kind::Join, m_LastJoin->address, 0, m_LastJoin->name, m_LastJoin->relay, 0, true });
+    }
+}
+
+void HitmanCoop::UpdateAutoSession(double p_Now) {
+    if (!m_AutoSession.Active() || !m_Unsupported.empty())
+        return;
+
+    coop::AutoSeen s_Seen = coop::AutoSeen::NoSession;
+
+    if (m_Session) {
+        switch (m_Session->Status().state) {
+            case coop::SessionState::Connected: s_Seen = coop::AutoSeen::Connected; break;
+            case coop::SessionState::Failed: s_Seen = coop::AutoSeen::Failed; break;
+            case coop::SessionState::Idle: s_Seen = coop::AutoSeen::NoSession; break;
+            default: s_Seen = coop::AutoSeen::Busy; break;
+        }
+    }
+
+    const bool s_ReconnectPending = m_Reconnecting && m_ReconnectAt > 0.0;
+    const coop::AutoAction s_Action = m_AutoSession.Update(p_Now, true, s_Seen, s_ReconnectPending);
+
+    if (s_Action == coop::AutoAction::None)
+        return;
+
+    const bool s_First = m_AutoSession.Tries() == 1;
+
+    if (s_Action == coop::AutoAction::Host) {
+        if (s_First)
+            m_World.Notify("Split-screen: hosting for the other copy of the game (port " + std::to_string(m_Port) + ").");
+
+        AppendLog("split-screen: hosting (try " + std::to_string(m_AutoSession.Tries()) + ")");
+        // No co-op server: the other copy is on this PC.
+        PushCommand({ Command::Kind::Host, {}, static_cast<uint16_t>(m_Port), m_NameBuffer, {}, 0, true });
+    }
+    else {
+        if (s_First)
+            m_World.Notify("Split-screen: joining the other copy of the game at " + m_AutoAddress + "...");
+
+        AppendLog("split-screen: joining " + m_AutoAddress + " (try " + std::to_string(m_AutoSession.Tries()) + ")");
+        PushCommand({ Command::Kind::Join, m_AutoAddress, 0, m_NameBuffer, {}, 0, true });
     }
 }
 
@@ -1329,6 +1380,13 @@ void HitmanCoop::ProcessCommands(double p_Now) {
     }
 
     for (const auto& s_Command : s_Commands) {
+        // The player hosted, joined or left themselves: split-screen's automatic start stops there.
+        if (!s_Command.automatic && m_AutoSession.Active() &&
+            (s_Command.kind == Command::Kind::Host || s_Command.kind == Command::Kind::Join || s_Command.kind == Command::Kind::Leave)) {
+            m_AutoSession.UserTookOver();
+            AppendLog("split-screen: the player took over (automatic host/join off until the game restarts)");
+        }
+
         if (s_Command.kind == Command::Kind::Chat || s_Command.kind == Command::Kind::QuickChat) {
             if (m_Session && m_Session->Status().state == coop::SessionState::Connected) {
                 m_Session->SendChat(s_Command.address, s_Command.kind == Command::Kind::QuickChat);
@@ -1411,7 +1469,7 @@ void HitmanCoop::ProcessCommands(double p_Now) {
                 m_ReconnectAttempt = 0;
                 m_ReconnectAt = 0.0;
                 m_Reconnecting = true;
-                PushCommand({ Command::Kind::Join, m_LastJoin->address, 0, m_LastJoin->name, m_LastJoin->relay });
+                PushCommand({ Command::Kind::Join, m_LastJoin->address, 0, m_LastJoin->name, m_LastJoin->relay, 0, true });
             }
 
             continue;
@@ -1681,6 +1739,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         }
     }
 
+    UpdateAutoSession(s_Now);
     ProcessCommands(s_Now);
 
     const bool s_JustEntered = m_World.UpdateSceneState();
