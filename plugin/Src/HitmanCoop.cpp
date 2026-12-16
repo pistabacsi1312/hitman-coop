@@ -1,4 +1,5 @@
 #include "HitmanCoop.h"
+#include "SplitScreenInput.h"
 #include "CoopText.h"
 #include "SteamLink.h"
 #include "CrashTrace.h"
@@ -497,6 +498,11 @@ void HitmanCoop::OnEngineInitialized() {
     }
     else
         m_Test.Trace("engine check: everything co-op needs is there");
+
+    // Split-screen (two copies on one PC): this copy touches the mouse pointer only while its
+    // window is the one in front.
+    if (m_AutoSession.Mode() != coop::AutoMode::Off)
+        AppendLog(SplitScreenInput::Install());
 
     if (!Globals::GameLoopManager)
         return;
@@ -1740,6 +1746,11 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     }
 
     UpdateAutoSession(s_Now);
+
+    if (SplitScreenInput::Installed())
+        if (const std::string s_Line = SplitScreenInput::Update(s_Now); !s_Line.empty())
+            AppendLog(s_Line);
+
     ProcessCommands(s_Now);
 
     const bool s_JustEntered = m_World.UpdateSceneState();

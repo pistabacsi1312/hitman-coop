@@ -10,6 +10,7 @@
 #include "SimNetwork.h"
 #include "TestFramework.h"
 #include "coop/AutoSession.h"
+#include "coop/PointerGate.h"
 #include "coop/Session.h"
 
 using namespace coop;
@@ -350,4 +351,64 @@ TEST(Split_ClientGameBackBeforeTheHostNoticedItWasGone) {
         if (std::getenv("SPLIT_TRACE"))
             std::fprintf(stderr, "seed %u: back after %.1f s, %d joins\n", s_Seed, s_Took, b.client.joins);
     }
+}
+
+// Two copies on one PC, one mouse pointer: only the copy in front touches it, and one that loses
+// the front lets go of its confinement once, so the pointer can reach the other window.
+TEST(Pointer_OnlyTheWindowInFrontHasIt) {
+    // A small model of Windows' one pointer and its confinement, and of two copies that each
+    // confine it to their own window every frame (what HITMAN does when it thinks it has the focus).
+    struct Rect { int l, t, r, b; };
+    const Rect c_Windows[2] = { { 0, 0, 1920, 540 }, { 0, 540, 1920, 1080 } };
+    PointerGate s_Gates[2];
+    bool s_Clipped = false;
+    Rect s_Clip {};
+    int s_X = 960, s_Y = 540;
+
+    const auto s_Frame = [&](int p_Front) {
+        for (int c = 0; c < 2; ++c) {
+            const bool s_InFront = c == p_Front;
+
+            if (s_Gates[c].LetGo(s_InFront))
+                s_Clipped = false;
+
+            if (s_Gates[c].Allow(s_InFront)) {
+                s_Clip = c_Windows[c];
+                s_Clipped = true;
+                s_Gates[c].Clipped(true);
+                s_X = (s_Clip.l + s_Clip.r) / 2;
+                s_Y = (s_Clip.t + s_Clip.b) / 2;
+            }
+        }
+    };
+
+    const auto s_Inside = [&](int c) {
+        return s_X >= c_Windows[c].l && s_X < c_Windows[c].r && s_Y >= c_Windows[c].t && s_Y < c_Windows[c].b;
+    };
+
+    // Player 1's window in front: the pointer stays in it, frame after frame.
+    for (int f = 0; f < 100; ++f) {
+        s_Frame(0);
+        CHECK(s_Inside(0));
+    }
+
+    // Alt+Tab to player 2's window: player 1's copy lets go, player 2's takes it.
+    s_Frame(1);
+    CHECK(s_Inside(1));
+    CHECK(!s_Gates[0].Holding());
+    CHECK(s_Gates[1].Holding());
+
+    // The desktop in front (Nucleus' input lock does that): nobody takes it, the last one lets go.
+    s_Frame(-1);
+    CHECK(!s_Gates[0].Holding() && !s_Gates[1].Holding());
+    CHECK(!s_Clipped);
+
+    for (int f = 0; f < 10; ++f)
+        s_Frame(-1);
+
+    CHECK(!s_Clipped);
+
+    // Back to player 1.
+    s_Frame(0);
+    CHECK(s_Inside(0) && s_Clipped);
 }
