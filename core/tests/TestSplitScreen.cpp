@@ -412,3 +412,90 @@ TEST(Pointer_OnlyTheWindowInFrontHasIt) {
     s_Frame(0);
     CHECK(s_Inside(0) && s_Clipped);
 }
+
+// ---- 0.15.0 sync fix 12.8: the keyboard and mouse reach only the copy in front -------------------
+// Dartmoor: player 1 played with keyboard and mouse, player 2 with a controller; player 1's keys
+// moved player 2's 47 too (both copies think they have the focus, Nucleus makes them).
+#include "coop/InputGate.h"
+
+namespace {
+std::vector<coop::InputEvent> Events(std::initializer_list<std::pair<uint32_t, uint32_t>> p_List) {
+    std::vector<coop::InputEvent> s_Out;
+
+    for (const auto& [s_Ofs, s_Data] : p_List)
+        s_Out.push_back({ s_Ofs, s_Data, static_cast<int>(s_Out.size()) });
+
+    return s_Out;
+}
+
+bool Has(const std::vector<coop::InputEvent>& p_Events, uint32_t p_Ofs, uint32_t p_Data) {
+    for (const auto& s_Event : p_Events)
+        if (s_Event.ofs == p_Ofs && s_Event.data == p_Data)
+            return true;
+
+    return false;
+}
+
+constexpr uint32_t c_W = 0x11, c_A = 0x1E, c_Down = 0x80, c_Up = 0x00;
+}
+
+TEST(Input_KeysGoOnlyToTheWindowInFront) {
+    using coop::Front;
+    // Player 1's copy (the keyboard player) and player 2's.
+    CHECK(coop::KeysAllowed(Front::Ours, true));
+    CHECK(coop::KeysAllowed(Front::Ours, false));      // player 2's window clicked: theirs
+    CHECK(!coop::KeysAllowed(Front::OtherGame, true));  // player 2's window in front: not player 1's
+    CHECK(!coop::KeysAllowed(Front::OtherGame, false)); // the Dartmoor case: player 1 in front
+    CHECK(coop::KeysAllowed(Front::Neither, true));     // input lock (desktop in front): player 1's
+    CHECK(!coop::KeysAllowed(Front::Neither, false));
+}
+
+TEST(Input_ShutOutCopyGetsNoPressesAndNothingSticks) {
+    coop::InputGateFilter f;
+
+    // In front: all of it, as read.
+    auto s_Out = f.Filter(Events({ { c_W, c_Down }, { c_A, c_Down } }), true, false, 16);
+    CHECK(s_Out.size() == 2);
+    CHECK(f.HeldDown() == 2);
+
+    // The other window comes in front while W and A are held: the game gets their release (so 47
+    // stops), and the new press of D isn't let through.
+    s_Out = f.Filter(Events({ { 0x20, c_Down } }), false, false, 16);
+    CHECK(Has(s_Out, c_W, c_Up) && Has(s_Out, c_A, c_Up));
+    CHECK(!Has(s_Out, 0x20, c_Down));
+    CHECK(s_Out.size() == 2);
+
+    // Released for real later: through (harmless), nothing added again.
+    s_Out = f.Filter(Events({ { c_W, c_Up } }), false, false, 16);
+    CHECK(s_Out.size() == 1 && Has(s_Out, c_W, c_Up));
+    s_Out = f.Filter({}, false, false, 16);
+    CHECK(s_Out.empty());
+
+    // In front again: all of it.
+    s_Out = f.Filter(Events({ { c_W, c_Down } }), true, false, 16);
+    CHECK(s_Out.size() == 1 && Has(s_Out, c_W, c_Down));
+}
+
+TEST(Input_ShutOutMouseDoesntTurnTheCamera) {
+    coop::InputGateFilter f;
+    // DIMOFS_X 0, DIMOFS_Y 4, DIMOFS_Z 8 (wheel), DIMOFS_BUTTON0 12.
+    auto s_Out = f.Filter(Events({ { 0, 25 }, { 4, 0xFFFFFFF0u }, { 12, c_Down } }), true, true, 16);
+    CHECK(s_Out.size() == 3);
+
+    s_Out = f.Filter(Events({ { 0, 40 }, { 4, 3 }, { 8, 120 }, { 13, c_Down } }), false, true, 16);
+    CHECK(!Has(s_Out, 0, 40) && !Has(s_Out, 4, 3) && !Has(s_Out, 8, 120)); // no turning, no wheel
+    CHECK(!Has(s_Out, 13, c_Down));                                          // no new click
+    CHECK(Has(s_Out, 12, c_Up));                                             // the held button let go
+    CHECK(s_Out.size() == 1);
+}
+
+TEST(Input_ReleasesThatDontFitComeNextTime) {
+    coop::InputGateFilter f;
+    f.Filter(Events({ { 1, c_Down }, { 2, c_Down }, { 3, c_Down } }), true, false, 16);
+    auto s_Out = f.Filter({}, false, false, 2);
+    CHECK(s_Out.size() == 2);
+    s_Out = f.Filter({}, false, false, 2);
+    CHECK(s_Out.size() == 1);
+    s_Out = f.Filter({}, false, false, 2);
+    CHECK(s_Out.empty());
+}

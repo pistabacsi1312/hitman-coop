@@ -516,7 +516,7 @@ void HitmanCoop::OnEngineInitialized() {
     // Split-screen (two copies on one PC): this copy touches the mouse pointer only while its
     // window is the one in front.
     if (m_AutoSession.Mode() != coop::AutoMode::Off)
-        AppendLog(SplitScreenInput::Install());
+        AppendLog(SplitScreenInput::Install(m_SplitKeyboard));
 
     if (!Globals::GameLoopManager)
         return;
@@ -624,6 +624,10 @@ void HitmanCoop::LoadSettings() {
         // Read again with the rest of the settings: keep what it has done unless the mode changed.
         if (s_Mode != m_AutoSession.Mode())
             m_AutoSession = coop::AutoSession(s_Mode);
+
+        // The keyboard and mouse player's copy (the handler says; without it, the hosting copy,
+        // player 1's): it keeps them while neither copy's window is in front (Nucleus' input lock).
+        m_SplitKeyboard = GetSettingBool("splitscreen", "keyboard", s_Mode == coop::AutoMode::Host);
     }
 
     m_AutoUpdate = GetSettingBool("general", "auto_update", true);

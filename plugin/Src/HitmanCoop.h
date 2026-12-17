@@ -276,6 +276,7 @@ private:
     // Split-screen (two copies on one PC, Nucleus Co-op): host or join by ourselves.
     // [splitscreen] mode = host | join, address = where the hosting copy is (127.0.0.1:<port>).
     coop::AutoSession m_AutoSession;
+    bool m_SplitKeyboard = true; // split-screen: this copy is the keyboard and mouse player's
     std::string m_AutoAddress;
     void UpdateAutoSession(double p_Now);
 
