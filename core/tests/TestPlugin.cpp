@@ -830,3 +830,91 @@ TEST(Bodies_FlungBodyGoesBackAndIsntFollowed) {
     CHECK(!PeerBodyTooFar(600.f));                            // pushed off Dubai's tower
     CHECK(PeerBodyTooFar(2683.8f));
 }
+
+// ---- 0.15.0 sync fix 12.7: a body the partner drags keeps up with their stand-in -----------------
+// Dartmoor (12.6): the body followed the stand-in 1.5-2 m behind all along a drag, and caught up only
+// once they let go. A rough model of the game: a ragdoll lying on the ground (sliding friction mu),
+// each frame given alpha * strength * (the speed change asked for); its speed measured over ~80 ms
+// as the plugin does. alpha (how the game turns our pushes into speed) isn't known: tried over a
+// range, from too weak to keep up at all to plenty.
+namespace {
+struct PullRun { float lagMean = 0.f, lagMax = 0.f, overshoot = 0.f, endOff = 0.f; };
+
+// p_Old: 12.6's pull (a lead of 0.12 s, then min(4 x distance, 3.5 m/s), at most 2 m/s more a frame).
+PullRun ModelDrag(bool p_Old, float p_Alpha, float p_Mu, float p_Strength) {
+    using namespace coop;
+    const float dt = 1.f / 60.f;
+    Vec3 x {}, v {}, vs {}, want { 0.7f, 0.f, 0.f }, wantVel {};
+    PullRun r;
+    int n = 0;
+
+    for (int i = 0; i < 60 * 9; ++i) {
+        const float t = i * dt;
+        const float pace = (t > 0.5f && t < 6.5f) ? 1.3f : 0.f; // dragged 6 s at 1.3 m/s, then let go
+        want.x += pace * dt;
+        wantVel.x += (pace - wantVel.x) * 0.3f;
+        Vec3 change;
+
+        if (p_Old) {
+            const float lead = std::clamp(wantVel.x * 0.12f, -0.5f, 0.5f);
+            const float e = want.x + lead - x.x;
+            const float desired = std::fabs(e) > 0.12f ? std::copysign(std::min(4.f * std::fabs(e), 3.5f), e) : 0.f;
+            change = { std::clamp(desired - vs.x, -2.f, 2.f), 0.f, 0.f };
+        }
+        else
+            change = PullChange(x, vs, want, wantVel, t < 6.5f, true);
+
+        v.x += p_Alpha * change.x * (p_Old ? 1.f : p_Strength) * 0.25f;
+        const float f = p_Mu * 9.8f * dt;
+        v.x = std::fabs(v.x) <= f ? 0.f : v.x - std::copysign(f, v.x);
+        x.x += v.x * dt;
+        vs.x += (v.x - vs.x) * (1.f - std::exp(-dt / 0.08f));
+
+        if (t > 1.5f && t < 6.5f) {
+            r.lagMean += want.x - x.x;
+            r.lagMax = std::max(r.lagMax, std::fabs(want.x - x.x));
+            ++n;
+        }
+
+        if (t > 6.5f)
+            r.overshoot = std::max(r.overshoot, x.x - want.x);
+    }
+
+    r.lagMean /= static_cast<float>(n);
+    r.endOff = std::fabs(want.x - x.x);
+    return r;
+}
+}
+
+TEST(Bodies_DraggedBodyKeepsUpWithTheDrag) {
+    for (const float s_Mu : { 0.6f, 1.0f }) {
+        for (const float s_Alpha : { 0.2f, 0.5f, 1.f, 2.f }) {
+            const PullRun s_Old = ModelDrag(true, s_Alpha, s_Mu, 1.5f);
+            const PullRun s_New = ModelDrag(false, s_Alpha, s_Mu, 1.5f);
+
+            // Never further behind than 12.6's, and no more than 0.75 m behind on average.
+            CHECK_MSG(s_New.lagMean <= s_Old.lagMean + 0.01f, "mu %.1f alpha %.1f: %.2f m behind, 12.6 %.2f", s_Mu, s_Alpha, s_New.lagMean, s_Old.lagMean);
+            CHECK_MSG(s_New.lagMean < 0.75f, "mu %.1f alpha %.1f: %.2f m behind the drag", s_Mu, s_Alpha, s_New.lagMean);
+            // Let go: it stops where it was left, not past it, and doesn't lie off.
+            CHECK_MSG(s_New.overshoot < 0.1f, "mu %.1f alpha %.1f: slid %.2f m past the place", s_Mu, s_Alpha, s_New.overshoot);
+            CHECK_MSG(s_New.endOff < 0.6f, "mu %.1f alpha %.1f: lies %.2f m off", s_Mu, s_Alpha, s_New.endOff);
+        }
+    }
+
+    // Where 12.6's couldn't keep up at all (it fell metres behind), the new one does.
+    const PullRun s_Old = ModelDrag(true, 0.2f, 1.0f, 1.5f), s_New = ModelDrag(false, 0.2f, 1.0f, 1.5f);
+    CHECK_MSG(s_Old.lagMean > 1.5f, "12.6's kept up in the model (%.2f m): the model isn't the case seen", s_Old.lagMean);
+    CHECK_MSG(s_New.lagMean < 0.75f, "%.2f m behind", s_New.lagMean);
+}
+
+// Not held (put where the partner left it): as before, at walking pace, and it stops there.
+TEST(Bodies_MovedBodyStillEasesIntoPlace) {
+    using namespace coop;
+    const Vec3 s_Far = PullChange({ 0, 0, 0 }, { 0, 0, 0 }, { 5, 0, 0 }, { 0, 0, 0 }, false, false);
+    CHECK(std::fabs(s_Far.x - 2.f) < 1e-4f); // (2.5 m/s wanted, at most 2 m/s more a frame)
+    const Vec3 s_There = PullChange({ 0, 0, 0 }, { 0, 0, 0 }, { 0.1f, 0, 0 }, { 0, 0, 0 }, false, false);
+    CHECK(std::fabs(s_There.x) < 1e-4f);
+    // Held and the drag stands still, close: nothing.
+    const Vec3 s_Rest = PullChange({ 0, 0, 0 }, { 0, 0, 0 }, { 0.05f, 0, 0 }, { 0, 0, 0 }, true, true);
+    CHECK(std::fabs(s_Rest.x) < 1e-4f);
+}

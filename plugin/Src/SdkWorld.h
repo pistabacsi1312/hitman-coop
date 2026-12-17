@@ -362,6 +362,9 @@ public:
         float bestOff = 1e9f;
         double progressAt = 0.0, hopUntil = -1.0;
         int hops = 0, tries = 0;
+        // Held: how far behind the partner's drag it followed (logged when they let go).
+        float gapMax = 0.f, gapSum = 0.f;
+        int gapCount = 0;
     };
     std::unordered_map<uint64_t, MovedBody> m_MovedBodies;
     // Test: 0 as it should, 2 hidden as before (moved bodies hidden, drags not followed).
@@ -374,6 +377,7 @@ public:
     // from the test channel ("bodymove lever 0.3", "bodymove bones 12").
     float m_PullLever = 0.15f;
     uint32_t m_PullBoneCount = 12;
+    float m_DragStrength = 1.5f; // [bodies] drag_strength: pushes on a body the partner drags (1 = 12.6's)
     bool CanMoveBodies() const;
     float PullBody(MovedBody& p_Body, float p_Dt);
     void HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf);
@@ -557,6 +561,7 @@ public:
     std::string BodyMoveTest(const std::string& p_Arg);
     std::string BodyProbeStart(const std::string& p_Arg);
     void SetBodyMoveMode(int p_Mode) { m_BodyMoveMode = p_Mode; m_BodiesStuck = false; }
+    void SetDragStrength(float p_Strength) { m_DragStrength = std::clamp(p_Strength, 0.5f, 3.f); }
     std::string DescribeVictims() const;
     // Test: puts our 47 that far behind the nearest standing NPC, facing the same way (ready to subdue).
     std::string StepBehindNearestNpc(float p_Distance, bool p_Loneliest = false);
@@ -631,6 +636,7 @@ private:
     bool m_VictimTest = false;
     int m_VictimTestApply = 0;
     bool m_VictimSendOff = false;
+    bool m_RemoteVictimLay = false; // the partner's victim already lay here when their stream began
     bool m_VictimDragTold = false; // "sent live to the partner" logged for this victim
     bool m_PoseIdentity = false;
     bool m_PoseHookFailed = false;

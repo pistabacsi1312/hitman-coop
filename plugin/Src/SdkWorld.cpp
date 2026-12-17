@@ -1570,7 +1570,8 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
         m_RemoteVictimRig = 0;
         // Already down here (a body lying in both games, now dragged by the partner): it isn't put
         // down again, it is pulled along from where it lies.
-        m_RemoteVictimDowned = m_HeldDown.count(p_Id) != 0 || ActorDown(s_Actor);
+        m_RemoteVictimLay = ActorDown(s_Actor);
+        m_RemoteVictimDowned = m_HeldDown.count(p_Id) != 0 || m_RemoteVictimLay;
         m_RemoteVictimDragged = false;
         m_RemoteVictimDownPos = p_Xf.pos;
         m_RemoteVictimStilled = false;
@@ -1602,7 +1603,9 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
             return;
         }
 
-        if (!m_RemoteVictimDragged && coop::Distance(m_RemoteVictimDownPos, p_Xf.pos) < 0.75f)
+        // (A body that already lay here before the partner took it: followed from its first 0.3 m.
+        // One just taken down falls its own way first: 0.75 m.)
+        if (!m_RemoteVictimDragged && coop::Distance(m_RemoteVictimDownPos, p_Xf.pos) < (m_RemoteVictimLay ? 0.3f : 0.75f))
             return;
 
         m_RemoteVictimDragged = true;
@@ -4188,20 +4191,7 @@ float SdkWorld::PullBody(MovedBody& p_Body, float p_Dt) {
     p_Body.prev = s_Is.pos;
     p_Body.hasPrev = true;
 
-    // Held by the partner: where their body is heading a moment from now (it moves on while ours
-    // catches up), but never more than half a metre ahead.
-    coop::Vec3 s_Target = p_Body.want.pos;
-
-    if (p_Body.stage == MovedBody::Held && p_Body.wantAt >= 0.0) {
-        coop::Vec3 s_Lead = p_Body.wantVel * 0.12f;
-        s_Lead.z = 0.f;
-
-        if (const float s_Len = std::sqrt(s_Lead.x * s_Lead.x + s_Lead.y * s_Lead.y); s_Len > 0.5f)
-            s_Lead = s_Lead * (0.5f / s_Len);
-
-        s_Target = s_Target + s_Lead;
-    }
-
+    const coop::Vec3 s_Target = p_Body.want.pos;
     const coop::Vec3 s_Err = s_Target - s_Is.pos;
     const float s_Flat = std::sqrt(s_Err.x * s_Err.x + s_Err.y * s_Err.y);
     const float s_Off = coop::Distance(s_Is.pos, p_Body.want.pos);
@@ -4210,20 +4200,18 @@ float SdkWorld::PullBody(MovedBody& p_Body, float p_Dt) {
     if (!s_Ragdoll || p_Dt <= 0.f || p_Body.stage == MovedBody::Waiting)
         return s_Off;
 
-    // The speed wanted: towards the place, at most a brisk drag, nothing once there.
-    const float s_Top = p_Body.drag ? 3.5f : 2.5f;
-    coop::Vec3 s_Want {};
+    // Held: how far behind the partner's drag it is (logged when they let go).
+    const bool s_Held = p_Body.stage == MovedBody::Held && p_Body.wantAt >= 0.0;
 
-    if (s_Flat > 0.12f) {
-        const float s_Speed = std::min(4.f * s_Flat, s_Top);
-        s_Want = { s_Err.x / s_Flat * s_Speed, s_Err.y / s_Flat * s_Speed, 0.f };
+    if (s_Held && m_Now - p_Body.since > 1.0) {
+        p_Body.gapMax = std::max(p_Body.gapMax, s_Flat);
+        p_Body.gapSum += s_Flat;
+        ++p_Body.gapCount;
     }
 
-    coop::Vec3 s_Change = { s_Want.x - p_Body.vel.x, s_Want.y - p_Body.vel.y, 0.f };
-    const float s_ChangeLen = std::sqrt(s_Change.x * s_Change.x + s_Change.y * s_Change.y);
-
-    if (s_ChangeLen > 2.f)
-        s_Change = s_Change * (2.f / s_ChangeLen);
+    // The flat push: the drag's own pace plus a correction while held, towards the place otherwise
+    // (see coop::PullChange).
+    coop::Vec3 s_Change = coop::PullChange(s_Is.pos, p_Body.vel, s_Target, p_Body.wantVel, s_Held, p_Body.drag);
 
     // Up a step or a stair: a little lift while the place is higher (never a throw). Caught on
     // something (a railing, a low wall, a chair) for a while: a short hop at a set rising speed (the
@@ -4233,11 +4221,15 @@ float SdkWorld::PullBody(MovedBody& p_Body, float p_Dt) {
     else if (s_Err.z > 0.25f && s_Flat < 2.5f)
         s_Change.z = std::clamp(std::min(2.f, s_Err.z * 3.f) - p_Body.vel.z, 0.f, 1.5f);
 
-    const float s_Gain = c_PullGain * std::clamp(p_Dt * 60.f, 0.25f, 3.f);
+    // Held, pushed harder (as strong as [bodies] drag_strength says): dragged at walking pace, a
+    // body lying on the ground needs more than one put back at its own pace.
+    // (Only the flat push: the lift up a step stays as it was, so a body never hops higher.)
+    const float s_Lift = c_PullGain * std::clamp(p_Dt * 60.f, 0.25f, 3.f);
+    const float s_Gain = s_Lift * (s_Held ? m_DragStrength : 1.f);
     // Pushed near its root: pushes far from a bone turn it, and a body pushed 0.3 m up its back
     // tumbled and flailed on the way.
     const float4 s_At(s_Is.pos.x, s_Is.pos.y, s_Is.pos.z + m_PullLever, 1.f);
-    const float4 s_Push(s_Change.x * s_Gain, s_Change.y * s_Gain, s_Change.z * s_Gain, 0.f);
+    const float4 s_Push(s_Change.x * s_Gain, s_Change.y * s_Gain, s_Change.z * s_Lift, 0.f);
 
     for (uint32_t b = 0; b < std::min<uint32_t>(m_PullBoneCount, c_PullBones); ++b)
         Functions::ZRagdollHandler_ApplyImpulseOnRagdoll->Call(s_Ragdoll, s_At, s_Push, b, false);
@@ -4274,6 +4266,8 @@ void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p
         s_Body.since = s_Body.progressAt = m_Now;
         s_Body.bestOff = 1e9f;
         s_Body.hops = 0;
+        s_Body.gapMax = s_Body.gapSum = 0.f;
+        s_Body.gapCount = 0;
     }
 
     // The drag's own speed (smoothed: the stream comes in steps).
@@ -4312,8 +4306,16 @@ void SdkWorld::LetGoBody(uint64_t p_Id) {
     s_It->second.bestOff = 1e9f;
     s_It->second.wantVel = {};
 
-    if (m_Trace)
-        m_Trace(std::string("body: ") + s_It->second.actor->m_sActorName.c_str() + " let go of by the partner");
+    if (m_Trace) {
+        const auto& s_B = s_It->second;
+        char s_Gap[160] = "";
+
+        if (s_B.gapCount > 0)
+            std::snprintf(s_Gap, sizeof(s_Gap), " (it followed %.2f m behind on average, %.2f m at most, drag strength %.1f)",
+                s_B.gapSum / static_cast<float>(s_B.gapCount), s_B.gapMax, m_DragStrength);
+
+        m_Trace(std::string("body: ") + s_B.actor->m_sActorName.c_str() + " let go of by the partner" + s_Gap);
+    }
 }
 
 bool SdkWorld::SomeoneNear(const coop::Vec3& p_Pos, float p_Range) const {

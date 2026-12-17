@@ -1,4 +1,6 @@
 #include "coop/BodyTracker.h"
+#include <algorithm>
+#include <cmath>
 
 namespace coop {
 
@@ -108,6 +110,38 @@ BodyTold ScanUnlistedBody(uint64_t p_Id, BodyRecord& p_Body, BodyPresence p_Pres
     s_Where.pos = p_Body.agreed;
     p_Out.push_back({ p_Id, static_cast<uint8_t>(ItemFlag_Body | ItemFlag_BodyHidden), s_Where });
     return BodyTold::TakenOut;
+}
+
+Vec3 PullChange(const Vec3& p_Is, const Vec3& p_Vel, const Vec3& p_Want, const Vec3& p_WantVel, bool p_Held, bool p_Drag) {
+    const float s_Ex = p_Want.x - p_Is.x, s_Ey = p_Want.y - p_Is.y;
+    const float s_Flat = std::sqrt(s_Ex * s_Ex + s_Ey * s_Ey);
+    Vec3 s_Desired {};
+    float s_ChangeTop = PullTuning::movedChangeTop;
+
+    if (p_Held) {
+        const float s_Pace = std::sqrt(p_WantVel.x * p_WantVel.x + p_WantVel.y * p_WantVel.y);
+
+        if (s_Flat > PullTuning::heldStill || s_Pace > 0.2f) {
+            s_Desired = { p_WantVel.x + s_Ex * PullTuning::heldGain, p_WantVel.y + s_Ey * PullTuning::heldGain, 0.f };
+            const float s_Len = std::sqrt(s_Desired.x * s_Desired.x + s_Desired.y * s_Desired.y);
+
+            if (s_Len > PullTuning::heldTop)
+                s_Desired = s_Desired * (PullTuning::heldTop / s_Len);
+        }
+
+        s_ChangeTop = PullTuning::heldChangeTop;
+    }
+    else if (s_Flat > PullTuning::still) {
+        const float s_Speed = std::min(4.f * s_Flat, p_Drag ? PullTuning::movedDragTop : PullTuning::movedTop);
+        s_Desired = { s_Ex / s_Flat * s_Speed, s_Ey / s_Flat * s_Speed, 0.f };
+    }
+
+    Vec3 s_Change = { s_Desired.x - p_Vel.x, s_Desired.y - p_Vel.y, 0.f };
+
+    if (const float s_Len = std::sqrt(s_Change.x * s_Change.x + s_Change.y * s_Change.y); s_Len > s_ChangeTop)
+        s_Change = s_Change * (s_ChangeTop / s_Len);
+
+    return s_Change;
 }
 
 } // namespace coop

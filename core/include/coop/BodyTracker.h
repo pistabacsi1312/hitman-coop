@@ -86,4 +86,22 @@ BodyTold ScanBody(uint64_t p_Id, BodyRecord& p_Body, bool p_New, const BodyScan&
 enum class BodyPresence : uint8_t { Absent, Disabled, Enabled };
 BodyTold ScanUnlistedBody(uint64_t p_Id, BodyRecord& p_Body, BodyPresence p_Presence, double p_Now, std::vector<ItemChange>& p_Out);
 
+// ---- Pulling a body (the partner's game moves ragdolls only by pushing them) --------------------
+// Each frame: the change in the body's flat speed to push for. Held (the partner drags it): the
+// drag's own speed, plus a correction towards where it should be, so it keeps up with the partner
+// instead of trailing until far enough behind to be hurried (0.15.0 sync fix 12.7: it trailed the
+// stand-in 1.5-2 m all along a drag, Dartmoor). Moved (put where the partner left it): towards the
+// place at walking pace, easing off as it arrives, as before.
+struct PullTuning {
+    static constexpr float heldGain = 3.f;      // m/s of correction per metre off, held
+    static constexpr float heldTop = 4.5f;      // m/s, held
+    static constexpr float heldChangeTop = 3.f; // m/s asked for in one frame, held
+    static constexpr float movedTop = 2.5f, movedDragTop = 3.5f;
+    static constexpr float movedChangeTop = 2.f;
+    static constexpr float still = 0.12f;       // m: close enough, nothing asked (moved)
+    static constexpr float heldStill = 0.08f;   // m: close enough while the drag stands still
+};
+
+Vec3 PullChange(const Vec3& p_Is, const Vec3& p_Vel, const Vec3& p_Want, const Vec3& p_WantVel, bool p_Held, bool p_Drag);
+
 } // namespace coop

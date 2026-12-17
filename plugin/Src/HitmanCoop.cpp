@@ -679,6 +679,10 @@ void HitmanCoop::LoadSettings() {
     // with 47's head. Off by default: an NPC in one of 47's suits crashed the game when it reacted
     // to a kill (Paris, 3.280.0). Set [partner] real_suits = true in HitmanCoop.ini to try it.
     m_World.SetHeroSuitStandIn(GetSettingBool("partner", "real_suits", false));
+
+    // How hard a body the partner drags is pushed along here (1.0 = as in 12.6; 1.5 by default; 0.5
+    // to 3.0). If a dragged body trails their stand-in, raise it; if it jerks or tumbles, lower it.
+    m_World.SetDragStrength(static_cast<float>(GetSettingDouble("bodies", "drag_strength", 1.5)));
     m_HudScale = std::clamp(static_cast<float>(GetSettingDouble("general", "hud_scale", 1.0)), 0.75f, 1.75f);
     m_HudOpacity = std::clamp(static_cast<float>(GetSettingDouble("general", "hud_opacity", 0.45)), 0.f, 1.f);
     m_ShowCompass = GetSettingBool("general", "show_compass", false);
