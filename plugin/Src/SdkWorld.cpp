@@ -218,6 +218,7 @@ void SdkWorld::OnSceneCleared() {
     // in it, and releasing their factories here freed them under it (crash at +0x322e91 when the
     // rebuild switched the freed "unseen" modifier on again, 3.280.0).
     m_PartnerActor = nullptr;
+    m_PartnerPin = {};
     m_RigBody = m_RigAnimator = m_RigSkeleton = nullptr;
     GamePause::Forget();
     CrashGuards::ClearPuppets();
@@ -1062,6 +1063,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
 
     m_Partner = s_Entity;
     m_PartnerActor = s_Actor;
+    m_PartnerPin = {};
     CrashGuards::SetActor(s_Actor);
     CrashGuards::SetKnowledge(s_Actor->m_pKnowledge);
     ResetPartnerRig(0.5);
@@ -1408,7 +1410,15 @@ void SdkWorld::PickLocalVictim() {
         m_VictimPickAt = m_Now;
 
         for (const auto& [s_Id, s_Actor] : m_NpcsById) {
-            if (!s_Actor || !s_Actor->m_bEnabled || m_HeldDown.count(s_Id) || s_Actor == m_RemoteVictim)
+            if (!s_Actor || !s_Actor->m_bEnabled || s_Actor == m_RemoteVictim)
+                continue;
+
+            // Knocked out by the partner: not ours to stream, unless our 47 drags it (0.15.0 sync fix
+            // 12.5: a body the partner knocked out was never streamed while we dragged it, so in their
+            // game it only slid to where we left it, afterwards).
+            const bool s_OurDrag = s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped;
+
+            if (m_HeldDown.count(s_Id) && !s_OurDrag)
                 continue;
 
             ZEntityRef s_Ref;
@@ -1451,6 +1461,7 @@ void SdkWorld::PickLocalVictim() {
         m_LocalVictim = s_Best;
         m_LocalVictimId = s_BestId;
         m_LocalVictimDownAt = -1.0;
+        m_VictimDragTold = false;
         m_VictimBones.clear();
         PoseHook::SetSource(AnimatorOf(s_Best), 1);
         std::vector<PoseHook::Bone> s_Stale;
@@ -1473,7 +1484,13 @@ bool SdkWorld::GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose&
     if (PoseHook::TakeSourcePose(s_Fresh, 1))
         m_VictimBones = std::move(s_Fresh);
 
-    if (m_VictimBones.size() < 2)
+    // A body (down, dragged or dumped by our 47) is sent without its pose if none was caught: the
+    // partner's game pulls its own body along by its place alone (see HoldBody), and a ragdoll's
+    // animator often isn't run at all, so no pose ever came and the drag was never sent (0.15.0
+    // sync fix 12.5: the partner's body only slid to where ours was left, afterwards).
+    const bool s_Body = ActorDown(m_LocalVictim);
+
+    if (m_VictimBones.size() < 2 && !s_Body)
         return false;
 
     ZEntityRef s_Ref;
@@ -1487,7 +1504,26 @@ bool SdkWorld::GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose&
     p_Xf = ToTransform(s_Spatial->GetObjectToWorldMatrix());
     p_Flags = (Dead(m_LocalVictim) ? 0 : coop::NpcFlag_Alive) |
         (Pacified(m_LocalVictim) ? coop::NpcFlag_Pacified : 0);
-    BonesToPose(m_VictimBones, p_Pose);
+
+    // Knocked out by the partner (dead here for want of a knock-out call): as the NPC list says it.
+    if (m_HeldDown.count(m_LocalVictimId))
+        p_Flags = coop::NpcFlag_Alive | coop::NpcFlag_Pacified;
+
+    if (m_VictimBones.size() < 2) {
+        p_Pose.rotations.clear();
+        p_Pose.rootPos = p_Pose.pelvisPos = {};
+    }
+    else
+        BonesToPose(m_VictimBones, p_Pose);
+
+    // (Logged once a drag is under way, not for the fall right after a takedown.)
+    if (s_Body && !m_VictimDragTold && m_Trace && (m_LocalVictim->m_bIsBeingDragged || m_LocalVictim->m_bIsBeingDumped ||
+                                                   (m_LocalVictimDownAt >= 0.0 && m_Now - m_LocalVictimDownAt > coop::BodyTuning::fallTime))) {
+        m_VictimDragTold = true;
+        m_Trace(std::string("body: ") + m_LocalVictim->m_sActorName.c_str() + " in our 47's hands, sent live to the partner" +
+            (m_VictimBones.size() < 2 ? " (no pose: its place only)" : ""));
+    }
+
     return true;
 }
 
@@ -1532,8 +1568,11 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
         m_RemoteVictim = s_Actor;
         m_RemoteVictimId = p_Id;
         m_RemoteVictimRig = 0;
-        m_RemoteVictimDowned = m_HeldDown.count(p_Id) != 0;
+        // Already down here (a body lying in both games, now dragged by the partner): it isn't put
+        // down again, it is pulled along from where it lies.
+        m_RemoteVictimDowned = m_HeldDown.count(p_Id) != 0 || ActorDown(s_Actor);
         m_RemoteVictimDragged = false;
+        m_RemoteVictimDownPos = p_Xf.pos;
         m_RemoteVictimStilled = false;
 
         // In the partner's hands, it reacts to nothing here: a guard both players take down at
@@ -2595,6 +2634,19 @@ void SdkWorld::ShowRemoteAvatar(const coop::Transform& p_Xf) {
         }
     }
 
+    // Posed by the partner: pinned where the partner's game has them (PoseHook.h), so its own
+    // movement code can't turn the body after this. It did: the partner's run then played facing
+    // another way than they went ("running backwards"), and vaults went the wrong way round.
+    if (PartnerPosed() && m_PartnerActor && !m_PartnerHidden) {
+        if (!m_PartnerPin.animator || m_Now - m_PartnerPin.lookedUpAt > 2.0) {
+            m_PartnerPin.animator = AnimatorOf(m_PartnerActor);
+            m_PartnerPin.lookedUpAt = m_Now;
+        }
+
+        m_PartnerPin.xf = p_Xf;
+        m_PartnerPin.at = m_Now;
+    }
+
     // Test channel: where it was asked to be and where it actually is, every frame.
     if (m_Now < m_TrackUntil) {
         if (FILE* s_File = std::fopen(m_TrackPath.c_str(), "a")) {
@@ -3144,12 +3196,27 @@ void SdkWorld::FlushNpcPins() {
             continue;
         }
 
+        // Down, or being taken down, by either 47: let go at once, not half a second later. A pin
+        // still on while the knock-out played (the game moving the body for the takedown, the pin
+        // holding its skeleton where the partner last had it) flung the ragdoll: Player 2 knocked
+        // out a puppet in Dartmoor and its body landed 2.7 km away (then "dumped in the ocean").
+        if (ZActor* s_Actor = FindNpc(s_It->first);
+            !s_Actor || s_Actor == m_LocalVictim || s_Actor == m_RemoteVictim || s_Actor->IsDead() || Pacified(s_Actor)) {
+            s_It = m_NpcPins.erase(s_It);
+            continue;
+        }
+
         if (s_It->second.animator) {
             const coop::Transform& s_Xf = s_It->second.xf;
             m_PinScratch.push_back({ s_It->second.animator, { s_Xf.rot.x, s_Xf.rot.y, s_Xf.rot.z, s_Xf.rot.w }, { s_Xf.pos.x, s_Xf.pos.y, s_Xf.pos.z } });
         }
 
         ++s_It;
+    }
+
+    if (m_PartnerPin.animator && m_Now - m_PartnerPin.at <= 0.5 && m_InScene && m_PartnerActor && !m_PartnerHidden) {
+        const coop::Transform& s_Xf = m_PartnerPin.xf;
+        m_PinScratch.push_back({ m_PartnerPin.animator, { s_Xf.rot.x, s_Xf.rot.y, s_Xf.rot.z, s_Xf.rot.w }, { s_Xf.pos.x, s_Xf.pos.y, s_Xf.pos.z } });
     }
 
     PoseHook::SetPins(m_PinScratch);
@@ -4903,6 +4970,22 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::ItemChange>& p_Out) {
             }
         }
 
+        // Flung by the physics (kilometres away since the last scan): back where it was, not told.
+        if (coop::BodyFlung(s_Body, s_Xf.pos)) {
+            if (CanMoveBodies())
+                MoveBodyTo(s_Id, s_Actor, { s_Body.scanPos, s_Xf.rot });
+
+            if (m_Trace && m_Now - s_Body.flungToldAt > 5.0) {
+                s_Body.flungToldAt = m_Now;
+                char s_Text[200];
+                std::snprintf(s_Text, sizeof(s_Text), "body: %s was flung %.0f m by the physics, put back where it lay (not told)",
+                    s_Actor->m_sActorName.c_str(), coop::Distance(s_Body.scanPos, s_Xf.pos));
+                m_Trace(s_Text);
+            }
+
+            continue;
+        }
+
         // Where it lies, whether our 47 has it, what to tell (see coop::ScanBody).
         coop::BodyScan s_Scan;
         s_Scan.xf = s_Xf;
@@ -4974,6 +5057,17 @@ void SdkWorld::ApplyPeerBody(const coop::ItemChange& p_Change) {
     coop::Transform s_Ours;
     const bool s_HaveOurs = ActorTransform(s_Actor, s_Ours);
     const float s_Off = s_HaveOurs ? coop::Distance(s_Ours.pos, p_Change.xf.pos) : 0.f;
+
+    // Kilometres from ours: flung by the physics in the partner's game, not where it lies.
+    if (s_HaveOurs && coop::PeerBodyTooFar(s_Off)) {
+        if (m_Trace) {
+            char s_Text[200];
+            std::snprintf(s_Text, sizeof(s_Text), "body: %s lies %.0f m away in the partner's game (flung there): ours stays", s_Actor->m_sActorName.c_str(), s_Off);
+            m_Trace(s_Text);
+        }
+
+        return;
+    }
 
     // Where it came to lie in the game it fell in. Ours is the partner's (put down here for them),
     // and fell its own way (each PC's ragdoll does): far off, it goes where theirs lies.

@@ -328,6 +328,51 @@ TEST(Session_VictimStreamsAndReleases) {
     CHECK(d.hostWorld.remoteVictimReleases == 1);
 }
 
+// A body dragged by the client's 47: a ragdoll gives no pose, so only its place is sent. It still
+// reaches the host live, frame after frame, along the drag (0.15.0 sync fix 12.5: no pose meant
+// nothing sent, and the host's body only slid to where the client left it, afterwards).
+TEST(Session_DraggedBodyWithoutAPoseStreamsLive) {
+    Duo d(23);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    d.clientWorld.victim.id = 78;
+    d.clientWorld.victim.pose = {};      // no pose at all
+    d.clientWorld.victim.flags = 0;      // dead
+    d.clientWorld.victim.xf.pos = { 0.f, 0.f, 0.f };
+
+    float s_MaxLag = 0.f;
+    int s_Shown = 0;
+
+    // Dragged 4 m along x at 1.2 m/s.
+    for (int i = 0; i < 200; ++i) {
+        d.clientWorld.victim.xf.pos.x = std::min(4.f, 1.2f * static_cast<float>(i) / 60.f);
+        const int s_Before = d.hostWorld.remoteVictimPoses;
+        d.Step(1.0 / 60.0);
+
+        if (d.hostWorld.remoteVictimPoses > s_Before && d.hostWorld.remoteVictim.id == 78) {
+            ++s_Shown;
+            s_MaxLag = std::max(s_MaxLag, d.clientWorld.victim.xf.pos.x - d.hostWorld.remoteVictim.xf.pos.x);
+        }
+    }
+
+    CHECK_MSG(s_Shown > 150, "shown on %d of 200 frames", s_Shown);
+    CHECK(d.hostWorld.remoteVictim.flags == 0);
+    CHECK(d.hostWorld.remoteVictim.pose.rotations.empty());
+    // Live: never more than the playback delay behind (1.2 m/s for ~0.1-0.2 s).
+    CHECK_MSG(s_MaxLag < 0.5f, "%.2f m behind", s_MaxLag);
+    d.Step(0.4); // the drag stops: where it was left
+    CHECK(Distance(d.hostWorld.remoteVictim.xf.pos, d.clientWorld.victim.xf.pos) < 0.05f);
+
+    // Let go of: released once.
+    d.clientWorld.victim.id = 0;
+    d.Step(1.0);
+    CHECK(d.hostWorld.remoteVictim.id == 0);
+    CHECK(d.hostWorld.remoteVictimReleases == 1);
+}
+
 TEST(Session_OutfitChangesPropagate) {
     Duo d(13);
     d.HostLoads(c_Miami, 0);
@@ -590,6 +635,32 @@ TEST(Session_PuppetThatWontStayPutRunsItsOwnAi) {
     // A while later it is tried again (here it still won't, so it goes back to its own AI).
     d.clientWorld.unplaceable.clear();
     d.Step(22.0);
+    CHECK(d.clientWorld.puppets.count(0x1001));
+}
+
+// Just handed over, a puppet is where the other game's AI left it until the first placings take
+// (Dartmoor: let go 0.55 s after a hand-over, 12.5 m off, then 20-31 m apart for 20 s). Not let go
+// in its first seconds.
+TEST(Session_JustHandedOverPuppetIsntLetGo) {
+    SessionConfig s_Cfg;
+    s_Cfg.unfollowDrift = 0.5f; // its first steps off already count
+    Duo d(44, s_Cfg, s_Cfg);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.clientWorld.unplaceable.insert(0x1001); // its placings don't take at first
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    for (int i = 0; i < 200 && !d.clientWorld.puppets.count(0x1001); ++i)
+        d.Step(0.05);
+
+    REQUIRE(d.clientWorld.puppets.count(0x1001));
+    d.Step(2.0);
+    d.clientWorld.unplaceable.clear(); // now they do
+    d.Step(8.0);
+    CHECK(!HasLogLine(d.clientWorld, "1001 doesn't stay where it is put"));
     CHECK(d.clientWorld.puppets.count(0x1001));
 }
 
@@ -3575,4 +3646,120 @@ TEST(Session_RejoinNumbersFarFromTheLastConnection) {
     }
 
     CHECK_MSG(s_Checked >= 60, "only %d new connections seen", s_Checked);
+}
+
+// ---- 0.15.0 sync fix 12.6: a guard busy in both games deals with the player it faces ----------
+// Dartmoor: the host was in a fight; the guards in it were the host's (claimed by the host's game,
+// renewed by every event of the fight), so they never saw the client beside them, gun out and
+// trespassing, for 2 minutes. The client was spotted only once the host was dead.
+
+namespace {
+MsgPlayerState InCombat() {
+    MsgPlayerState s;
+    s.threat = Threat_Combat;
+    return s;
+}
+
+// Steps the duo, the host's game raising an event about the guard every second (a fight going on
+// there). Returns for how many of the steps the client's game ran the guard (not a puppet there);
+// p_Steps: how many steps there were.
+int FightOn(Duo& d, uint64_t p_Id, double p_Seconds, int* p_Steps = nullptr, int* p_HostRan = nullptr) {
+    int s_ClientRan = 0;
+    int s_Steps = 0;
+    int s_HostRan = 0;
+    double s_NextEvent = d.t;
+
+    for (const double s_End = d.t + p_Seconds; d.t < s_End;) {
+        if (d.t >= s_NextEvent) {
+            d.host.ClaimNpc(p_Id, d.t, 40.0, "is in our game's Spotted");
+            s_NextEvent = d.t + 1.0;
+        }
+
+        d.Step(0.1);
+        ++s_Steps;
+        s_ClientRan += d.clientWorld.puppets.count(p_Id) ? 0 : 1;
+        s_HostRan += d.hostWorld.puppets.count(p_Id) ? 0 : 1;
+    }
+
+    if (p_Steps)
+        *p_Steps = s_Steps;
+
+    if (p_HostRan)
+        *p_HostRan = s_HostRan;
+
+    return s_ClientRan;
+}
+}
+
+// It can't see the host (the host is behind it); the armed client is in front of it: the client's.
+TEST(Spot12_GuardInTheHostsFightSeesTheArmedClient) {
+    Duo d(61);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { -10.f, 0.f, 0.f }; // behind it
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 0.f, 0.f, 60.f }; // far off at first
+    d.host.SetLocalPlayerState(InCombat());
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    FightOn(d, 0x1000, 9.0);
+    REQUIRE(d.clientWorld.puppets.count(0x1000)); // the host's fight is the host's while the client is away
+
+    // The client walks up in front of it, gun out.
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 12.f, 0.f, 0.f };
+    d.client.SetLocalPlayerState(GunOut());
+    FightOn(d, 0x1000, 3.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000),
+              "a guard in the host's fight never went to the armed client in front of it");
+
+    // The host's fight goes on (events about it every second): it stays the client's.
+    // (Longer than the 8 s the host's claims wait: past that, its fight still doesn't take it back.)
+    int s_Steps = 0, s_HostRan = 0;
+    const int s_Ran = FightOn(d, 0x1000, 12.0, &s_Steps, &s_HostRan);
+    CHECK_MSG(s_Ran == s_Steps, "taken back by the host's fight (client ran it %d of %d steps)", s_Ran, s_Steps);
+    CHECK_MSG(s_HostRan == 0, "both games ran it for %d steps", s_HostRan);
+    CHECK(HasLogLine(d.hostWorld, "busy in both games: the client's game runs it"));
+}
+
+// It sees both, the host much nearer: the host keeps it. The calm client isn't taken into account.
+TEST(Spot12_GuardFacingTheNearerHostStaysTheHosts) {
+    for (const bool s_ClientArmed : { true, false }) {
+        Duo d(62);
+        d.HostLoads(c_Miami, 10);
+        d.ClientLoads(c_Miami, 10, 0.f);
+        d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+        d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 6.f, 0.f, 0.f };    // in front, near
+        d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 20.f, 0.f, 1.f }; // in front, further
+        d.host.SetLocalPlayerState(InCombat());
+
+        if (s_ClientArmed)
+            d.client.SetLocalPlayerState(GunOut());
+
+        d.Start();
+        REQUIRE(d.StepUntilSynced(2.0));
+        FightOn(d, 0x1000, 1.0); // the first hand-out of NPCs
+        const int s_Ran = FightOn(d, 0x1000, 12.0);
+        CHECK_MSG(s_Ran == 0, "the host's guard went to the %s client further off (%d steps)", s_ClientArmed ? "armed" : "calm", s_Ran);
+    }
+}
+
+// The guard spotted the client in the client's game (a claim from there) while the host's fight
+// still names it, and it can't see the host: the client's.
+TEST(Spot12_GuardThatSpottedTheClientThereIsTheirs) {
+    Duo d(63);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { -10.f, 0.f, 0.f }; // behind it
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 0.f, 0.f, 60.f }; // far off: it can't see them either
+    d.host.SetLocalPlayerState(InCombat());
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    FightOn(d, 0x1000, 9.0);
+    REQUIRE(d.clientWorld.puppets.count(0x1000));
+
+    d.client.ClaimNpc(0x1000, d.t, 40.0, "is in our game's Spotted");
+    FightOn(d, 0x1000, 3.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000),
+              "the guard that spotted the client stayed the host's");
 }

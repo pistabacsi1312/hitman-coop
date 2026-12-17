@@ -10,6 +10,14 @@ bool PeerBodyIsStale(const BodyRecord& p_Body, uint8_t p_Flags, double p_Now) {
     return (p_Flags & ItemFlag_Again) && (BodyInOurHands(p_Body, p_Now) || p_Now - p_Body.handledAt < BodyTuning::oursIsNewer);
 }
 
+bool BodyFlung(const BodyRecord& p_Body, const Vec3& p_Pos) {
+    return p_Body.scanKnown && Distance(p_Body.scanPos, p_Pos) > BodyTuning::flungStep;
+}
+
+bool PeerBodyTooFar(float p_Off) {
+    return p_Off > BodyTuning::peerTooFar;
+}
+
 BodyTold ScanBody(uint64_t p_Id, BodyRecord& p_Body, bool p_New, const BodyScan& p_Scan, double p_Now, std::vector<ItemChange>& p_Out) {
     using namespace BodyTuning;
     const Vec3 s_Pos = p_Scan.xf.pos;

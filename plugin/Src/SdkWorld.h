@@ -319,6 +319,7 @@ public:
     // Where each body lies and what was told of it (see coop::BodyRecord, coop::ScanBody), and what
     // it wears.
     struct Body : coop::BodyRecord {
+        double flungToldAt = -100.0;
         // What it wears: 47 taking its clothes changes it (the partner is told, see BodyOutfit).
         bool outfitKnown = false;
         const void* kit = nullptr;
@@ -481,6 +482,7 @@ public:
         double lookedUpAt = -100.0;
     };
     std::unordered_map<uint64_t, NpcPin> m_NpcPins;
+    NpcPin m_PartnerPin; // the partner's stand-in, while the partner's pose arrives
     std::vector<PoseHook::Pin> m_PinScratch;
     float m_PinTestYaw = 0.f; // test: puppets are put down turned by this many degrees
     // The script sync (WorldScript.h): the level's interactions by their place in the scene.
@@ -629,6 +631,7 @@ private:
     bool m_VictimTest = false;
     int m_VictimTestApply = 0;
     bool m_VictimSendOff = false;
+    bool m_VictimDragTold = false; // "sent live to the partner" logged for this victim
     bool m_PoseIdentity = false;
     bool m_PoseHookFailed = false;
     std::vector<PoseHook::Bone> m_PoseScratch;

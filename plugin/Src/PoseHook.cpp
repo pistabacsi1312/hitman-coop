@@ -231,9 +231,11 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         if (p_This == g_Watched[i].load(std::memory_order_relaxed))
             s_Watched = static_cast<int>(i);
 
+    // The partner's stand-in (the target) can be pinned too (0.15.0 sync fix 12.4): its own movement
+    // code turned it after it was placed, so the partner's run played facing the wrong way ("running
+    // backwards", vaults the wrong way round). Its pin goes on after the partner's pose is in, below.
     PoseHook::Pin s_Pin;
-    const bool s_Pinned = !s_IsTarget && g_PinCount.load(std::memory_order_relaxed) && g_PinsOn.load(std::memory_order_relaxed) &&
-        FindPin(p_This, s_Pin);
+    const bool s_Pinned = g_PinCount.load(std::memory_order_relaxed) && g_PinsOn.load(std::memory_order_relaxed) && FindPin(p_This, s_Pin);
 
     if (s_Source < 0 && s_Extra < 0 && !s_IsTarget && s_Watched < 0 && !s_Pinned)
         return;
@@ -282,7 +284,7 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
     }
 
     // After the partner's pose is in: the whole skeleton as it stands in the partner's game.
-    if (s_Pinned)
+    if (s_Pinned && !s_IsTarget)
         ApplyPin(s_Bones[0], s_Pin, p_World);
 
     if (s_IsTarget) {
@@ -291,6 +293,9 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         g_TargetNative.assign(s_Bones, s_Bones + s_Count);
 
         if (!g_HasTargetPose) {
+            if (s_Pinned)
+                ApplyPin(s_Bones[0], s_Pin, p_World);
+
             CaptureTarget(s_Bones, s_Count, p_World);
             return;
         }
@@ -314,6 +319,10 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
             if (g_AllPositions || i < 2)
                 std::memcpy(s_Bones[i].pos, s_Source.pos, sizeof(s_Bones[i].pos));
         }
+
+        // The partner's root, then turned and moved to where the partner's game has them.
+        if (s_Pinned)
+            ApplyPin(s_Bones[0], s_Pin, p_World);
 
         CaptureTarget(s_Bones, s_Count, p_World);
     }

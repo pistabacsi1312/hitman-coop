@@ -282,6 +282,31 @@ void Session::ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds, const char
         return;
 
     p_Seconds = std::clamp(p_Seconds, 0.5, 120.0);
+
+    // Host: just left to the client's game, busy with their 47 (see the owner check): our game's
+    // next reasons for it don't take it back meanwhile.
+    // Nor once that wait is over, while it is still busy with the client's 47 and can't see ours.
+    if (m_Role == SessionRole::Host && OwnerOf(p_Id) == NpcOwner_Client) {
+        const auto s_Yield = m_ClaimYieldedUntil.find(p_Id);
+
+        if (s_Yield != m_ClaimYieldedUntil.end() && s_Yield->second > p_Now)
+            return;
+
+        if (s_Yield != m_ClaimYieldedUntil.end()) {
+            const auto s_Chase = m_ClientChasedUntil.find(p_Id);
+            const auto s_Seen = m_ClientSeenUntil.find(p_Id);
+            const auto s_Ours = m_SeesUsUntil.find(p_Id);
+            const bool s_TheirBusy = (s_Chase != m_ClientChasedUntil.end() && s_Chase->second > p_Now) ||
+                (s_Seen != m_ClientSeenUntil.end() && s_Seen->second > p_Now && m_PeerStateAt >= 0.0 && PlayerNoticeable(m_PeerState));
+            const bool s_SeesOurs = s_Ours != m_SeesUsUntil.end() && s_Ours->second > p_Now;
+
+            if (s_TheirBusy && !s_SeesOurs) {
+                s_Yield->second = p_Now + m_Config.ownerHoldTime;
+                return;
+            }
+        }
+    }
+
     const bool s_New = !Claimed(p_Id);
     double& s_Until = m_ClaimedUntil[p_Id];
     s_Until = std::max(s_Until, p_Now + p_Seconds);
@@ -316,6 +341,7 @@ void Session::ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds, const char
 
     // Old claims go (a long fight keeps renewing its own).
     std::erase_if(m_ClaimedUntil, [&](const auto& p_Claim) { return p_Claim.second < p_Now - 10.0; });
+    std::erase_if(m_ClaimYieldedUntil, [&](const auto& p_Yield) { return p_Yield.second < p_Now - 10.0; });
     std::erase_if(m_ClaimToldUntil, [&](const auto& p_Claim) { return p_Claim.second < p_Now - 10.0; });
 }
 
@@ -2200,8 +2226,10 @@ void Session::ReconcilePuppets() {
             m_Puppets.erase(s_Npc.id);
         }
 
-        if (s_Want)
+        if (s_Want) {
             Log(LogLevel::Debug, "npc", "%016llx is a puppet of the partner's game now", static_cast<unsigned long long>(s_Npc.id));
+            m_PuppetedAt[s_Npc.id] = m_TickNow;
+        }
 
         m_World.SetNpcPuppet(s_Npc.id, s_Want);
     }
@@ -2217,6 +2245,7 @@ void Session::ReleasePuppets() {
     m_Puppets.clear();
     m_UnfollowingUntil.clear();
     m_UnfollowCount.clear();
+    m_PuppetedAt.clear();
     m_NpcOwner.clear();
     m_OwnerChangedAt.clear();
     m_NextOwnerRefresh = 0.0;
@@ -2227,6 +2256,7 @@ void Session::ReleasePuppets() {
     m_SeesUsUntil.clear();
     m_SawUsLast.clear();
     m_ClaimedUntil.clear();
+    m_ClaimYieldedUntil.clear();
     m_ClaimToldUntil.clear();
     m_ContactId = 0;
     m_ContactUntil = -1.0;
@@ -2370,6 +2400,58 @@ void Session::UpdateSharedNpcs(double p_Now) {
             for (const auto& s_Npc : s_Npcs) {
                 if (!s_Npc.Alive() || KnockedOut(s_Npc))
                     continue;
+
+                // Busy in our game (it spotted our 47, it is in a fight, it is looking into something)
+                // while the client's game has a reason for it too (it can see the client's 47 and
+                // would react to them, or it is after them in their game): it deals with one of the
+                // two, the one it is actually facing. It goes to the client if it can't see our 47,
+                // or the client is clearly nearer (0.15.0 sync fix 12.6: our claims always won, so a
+                // guard fighting the host never saw the client beside it, gun out and trespassing,
+                // for 2 minutes; the client was spotted only once the host was dead).
+                const bool s_HostTouch = s_Npc.id == m_ContactId && m_LastTick < m_ContactUntil;
+
+                if (!s_HostTouch && Claimed(s_Npc.id)) {
+                    const auto s_ChaseIt = m_ClientChasedUntil.find(s_Npc.id);
+                    const auto s_SeenIt = m_ClientSeenUntil.find(s_Npc.id);
+                    const bool s_ClientChases = s_ChaseIt != m_ClientChasedUntil.end() && s_ChaseIt->second > p_Now;
+                    const bool s_ClientSees = s_SeenIt != m_ClientSeenUntil.end() && s_SeenIt->second > p_Now && m_PeerStateAt >= 0.0 &&
+                        PlayerNoticeable(m_PeerState);
+
+                    if (s_ClientChases || s_ClientSees) {
+                        const auto s_HostIt = m_SeesUsUntil.find(s_Npc.id);
+                        const bool s_HostSees = s_HostIt != m_SeesUsUntil.end() && s_HostIt->second > p_Now;
+                        const float s_ToHost = Distance(s_Local.pos, s_Npc.xf.pos);
+                        const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
+                        const uint8_t s_Owner = OwnerOf(s_Npc.id);
+                        const auto s_HoldIt = m_OwnerChangedAt.find(s_Npc.id);
+                        const bool s_Holding = s_HoldIt != m_OwnerChangedAt.end() && p_Now - s_HoldIt->second < m_Config.ownerHoldTime;
+                        uint8_t s_Want = s_Owner;
+
+                        if (!s_HostSees)
+                            s_Want = NpcOwner_Client;
+                        else if (!s_Holding && s_Owner == NpcOwner_Host && s_ToClient + m_Config.sightSwitchMargin < s_ToHost)
+                            s_Want = NpcOwner_Client;
+                        else if (!s_Holding && s_Owner == NpcOwner_Client && s_ToHost + m_Config.sightSwitchMargin < s_ToClient)
+                            s_Want = NpcOwner_Host;
+
+                        if (s_Want == NpcOwner_Client) {
+                            // Ours no more: our claim goes, and our game's next reasons for it (a
+                            // puppet here still raises events) don't take it back for a while.
+                            m_ClaimedUntil.erase(s_Npc.id);
+                            m_ClaimYieldedUntil[s_Npc.id] = p_Now + m_Config.ownerHoldTime;
+                        }
+
+                        if (s_Want != s_Owner) {
+                            s_Changes.push_back({ s_Npc.id, s_Want });
+                            ++m_LogCount.sharedClaims;
+                            Log(LogLevel::Debug, "npc", "%016llx busy in both games: %s (%.1f m from ours, %.1f m from theirs%s)",
+                                static_cast<unsigned long long>(s_Npc.id), s_Want == NpcOwner_Client ? "the client's game runs it" : "ours runs it",
+                                s_ToHost, s_ToClient, s_HostSees ? "" : ", it can't see ours");
+                        }
+
+                        continue;
+                    }
+                }
 
                 // Our own 47 is on it: ours.
                 if (InContact(s_Npc.id)) {
@@ -2943,6 +3025,13 @@ void Session::MeasurePuppetDrift() {
             continue;
 
         const float s_Drift = Distance(s_Npc.xf.pos, s_It->second.placed.pos);
+
+        // Just handed over: its first placings haven't taken yet (see unfollowGrace).
+        if (const auto s_At = m_PuppetedAt.find(s_Npc.id); s_At != m_PuppetedAt.end() && m_TickNow - s_At->second < m_Config.unfollowGrace) {
+            s_It->second.offPlace = 0;
+            continue;
+        }
+
         m_LogCount.driftSum += s_Drift;
         ++m_LogCount.driftCount;
         m_LogCount.driftMax = std::max(m_LogCount.driftMax, s_Drift);
@@ -3033,7 +3122,7 @@ void Session::LogStats(double p_Now) {
         " | npcs %zu listed, %zu ours, %zu puppets, %zu theirs without data"
         " | sent %.1f snapshots/s (%.0f npcs/s), %.1f poses/s (%.1f whole, %.0f bones each), %zu posed"
         " | got %.1f snapshots/s (%.0f npcs/s), %.1f poses/s, %u waiting for a whole one, %zu puppets posed"
-        " | %u changed hands, puppets +%u -%u (%u for no data, %u didn't stay put, %u hit by our 47), %u by who they see | puppet drift avg %.2f m, max %.2f m"
+        " | %u changed hands, puppets +%u -%u (%u for no data, %u didn't stay put, %u hit by our 47), %u by who they see, %u busy in both games | puppet drift avg %.2f m, max %.2f m"
         " | playback delay npcs %.0f ms, partner %.0f ms",
         IsSynced() ? "together" : "connected, not together", s_Stats.rttMs, m_MinRtt < 1e8 ? m_MinRtt : 0.0, s_Stats.pingMs, s_Stats.lossPercent,
         s_Stats.jitterMs, s_OutKbps, s_InKbps, s_Stats.reliablePending, static_cast<unsigned long long>(s_Stats.unreliableDeferred),
@@ -3043,7 +3132,7 @@ void Session::LogStats(double p_Now) {
         c.snapshotsOut / s_Span, c.npcsOut / s_Span, c.posesOut / s_Span, c.posesFullOut / s_Span,
         c.posesOut ? static_cast<double>(c.poseBonesOut) / c.posesOut : 0.0, m_PoseIds.size(),
         c.snapshotsIn / s_Span, c.npcsIn / s_Span, c.posesIn / s_Span, c.posesWaiting, s_Posed,
-        c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.unfollowing, c.claims, c.sightClaims,
+        c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.unfollowing, c.claims, c.sightClaims, c.sharedClaims,
         c.driftCount ? c.driftSum / c.driftCount : 0.0, c.driftMax,
         s_DelayCount ? s_DelaySum / s_DelayCount * 1000.0 : 0.0, m_RemoteAvatar.Delay() * 1000.0);
 }

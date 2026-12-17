@@ -186,6 +186,10 @@ struct SessionConfig {
     // session's 64 puppets for being 4 to 5 m off, though the pose pins draw a puppet where the
     // partner has it whatever its body does; let go for good after 20 s, 70 times (seen in live sessions).
     float unfollowDrift = 10.f;
+    // ...but not in its first seconds as a puppet: just handed over, it is still where the other
+    // game's AI left it, a few metres from where the partner has it, until the first placings take
+    // (Dartmoor: one let go 0.55 s after a hand-over, 12.5 m off, and 20-31 m apart for 20 s).
+    double unfollowGrace = 2.5;
     // A death is told once the NPC has read as dead this long (a knock-out reads as dead at first,
     // until the game's Pacify event comes: told as a death, the partner's game killed it), or
     // deathConfirmDown for one already known knocked out or dead at first sight. It is a game's to
@@ -455,6 +459,7 @@ private:
         uint32_t posesFullOut = 0, poseBonesOut = 0, posesWaiting = 0; // waiting: changes for a pose we hadn't got
         uint32_t unfollowing = 0; // puppets that didn't stay where they were put, given their AI back
         uint32_t claims = 0;      // NPCs our 47 hit, taken over from the partner's game
+        uint32_t sharedClaims = 0; // busy in both games: given to the one it faces (see the owner check)
         uint32_t sightClaims = 0; // NPCs that could see our 47, taken over from the partner's game
         uint32_t ownerChanges = 0, puppetsOn = 0, puppetsOff = 0, staleReleased = 0;
         // How far puppets had got from where we last put them (their legs keep walking).
@@ -716,6 +721,8 @@ private:
     // ladder, a vehicle): their own AI runs until then, so at least their legs match their path.
     std::unordered_map<uint64_t, double> m_UnfollowingUntil;
     std::unordered_map<uint64_t, int> m_UnfollowCount; // times each was let go (the next time doubles)
+    std::unordered_map<uint64_t, double> m_ClaimYieldedUntil; // host: left to the client's game, our claims wait
+    std::unordered_map<uint64_t, double> m_PuppetedAt; // when each became a puppet here (see unfollowGrace)
     Transform m_RemoteAvatarLast;
     bool m_HaveRemoteAvatar = false;
     double m_NextOwnerCheck = 0.0;

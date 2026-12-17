@@ -815,3 +815,18 @@ TEST(Bodies_DragRightAfterTheTakedownIsTold) {
     s.Wait(30.0);
     CHECK(s.Count(BodyTold::Moved) == 1);
 }
+
+// Dartmoor: a knocked-out puppet's ragdoll landed 2.7 km away in one game, and the other game moved
+// its body there too (where the game then counted it "dumped in the ocean").
+TEST(Bodies_FlungBodyGoesBackAndIsntFollowed) {
+    BodyRecord s_Body;
+    CHECK(!BodyFlung(s_Body, { 2000.f, 0.f, 0.f }));          // no scan yet: nothing to compare
+    s_Body.scanKnown = true;
+    s_Body.scanPos = { 10.f, 20.f, 1.f };
+    CHECK(!BodyFlung(s_Body, { 12.f, 21.f, 1.f }));           // dragged along
+    CHECK(!BodyFlung(s_Body, { 10.f, 20.f, -60.f }));         // fell off a ledge, a long way
+    CHECK(BodyFlung(s_Body, { 1700.f, 900.f, -40.f }));       // flung
+    CHECK(!PeerBodyTooFar(1.6f));
+    CHECK(!PeerBodyTooFar(600.f));                            // pushed off Dubai's tower
+    CHECK(PeerBodyTooFar(2683.8f));
+}
