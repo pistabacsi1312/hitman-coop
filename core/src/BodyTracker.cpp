@@ -144,4 +144,66 @@ Vec3 PullChange(const Vec3& p_Is, const Vec3& p_Vel, const Vec3& p_Want, const V
     return s_Change;
 }
 
+Vec3 AxisOf(const Quat& p_Rot, int p_Axis) {
+    const Quat q = Normalize(p_Rot);
+    const float x = q.x, y = q.y, z = q.z, w = q.w;
+
+    switch (p_Axis) {
+    case 0: return { 1.f - 2.f * (y * y + z * z), 2.f * (x * y + w * z), 2.f * (x * z - w * y) };
+    case 1: return { 2.f * (x * y - w * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z + w * x) };
+    default: return { 2.f * (x * z + w * y), 2.f * (y * z - w * x), 1.f - 2.f * (x * x + y * y) };
+    }
+}
+
+int LyingAxis(const Quat& p_Rot) {
+    int s_Best = -1;
+    float s_BestFlat = TurnTuning::flatMin;
+
+    for (int a = 0; a < 3; ++a) {
+        const Vec3 v = AxisOf(p_Rot, a);
+        const float s_Flat = std::sqrt(v.x * v.x + v.y * v.y);
+
+        if (s_Flat > s_BestFlat) {
+            s_BestFlat = s_Flat;
+            s_Best = a;
+        }
+    }
+
+    return s_Best;
+}
+
+bool AxisHeading(const Quat& p_Rot, int p_Axis, float& p_Heading) {
+    if (p_Axis < 0 || p_Axis > 2)
+        return false;
+
+    const Vec3 v = AxisOf(p_Rot, p_Axis);
+
+    if (std::sqrt(v.x * v.x + v.y * v.y) < TurnTuning::flatMin)
+        return false;
+
+    p_Heading = std::atan2(v.y, v.x);
+    return true;
+}
+
+float HeadingDiff(float p_A, float p_B) {
+    constexpr float c_Pi = 3.14159265f;
+    float d = std::fmod(p_A - p_B, 2.f * c_Pi);
+
+    if (d > c_Pi)
+        d -= 2.f * c_Pi;
+    else if (d < -c_Pi)
+        d += 2.f * c_Pi;
+
+    return d;
+}
+
+float TurnChange(float p_Off, float p_Rate) {
+    float s_Want = 0.f;
+
+    if (std::fabs(p_Off) > TurnTuning::still)
+        s_Want = std::clamp(p_Off * TurnTuning::gain, -TurnTuning::top, TurnTuning::top);
+
+    return std::clamp(s_Want - p_Rate, -TurnTuning::changeTop, TurnTuning::changeTop);
+}
+
 } // namespace coop

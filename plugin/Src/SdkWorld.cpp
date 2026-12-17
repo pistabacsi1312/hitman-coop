@@ -4234,7 +4234,76 @@ float SdkWorld::PullBody(MovedBody& p_Body, float p_Dt) {
     for (uint32_t b = 0; b < std::min<uint32_t>(m_PullBoneCount, c_PullBones); ++b)
         Functions::ZRagdollHandler_ApplyImpulseOnRagdoll->Call(s_Ragdoll, s_At, s_Push, b, false);
 
+    if (s_Held && m_DragTurn > 0.f)
+        TurnBody(p_Body, s_Is, p_Dt, s_Lift);
+    else
+        p_Body.hasHeading = false;
+
     return s_Off;
+}
+
+// Held by the partner: turned about the vertical to lie the way their body does (0.15.0 sync fix
+// 12.10: pulled from its middle, it swung round and round behind the stand-in). Two opposite pushes
+// half a metre either side of its middle, across it: they turn it without moving it (the pull
+// above does that), on each of its main bones alike, so it turns as one.
+void SdkWorld::TurnBody(MovedBody& p_Body, const coop::Transform& p_Is, float p_Dt, float p_Gain) {
+    ZRagdollHandler* s_Ragdoll = p_Body.actor->m_pRagdollHandler;
+
+    if (!s_Ragdoll || p_Dt <= 0.f)
+        return;
+
+    // The axis that lies flat on theirs, chosen once (a body on its back has two: its length and
+    // its width; either reads the turn, as long as it is the same one throughout).
+    if (p_Body.turnAxis < 0)
+        p_Body.turnAxis = coop::LyingAxis(p_Body.want.rot);
+
+    float s_Want = 0.f, s_Heading = 0.f;
+
+    if (!coop::AxisHeading(p_Body.want.rot, p_Body.turnAxis, s_Want) || !coop::AxisHeading(p_Is.rot, p_Body.turnAxis, s_Heading)) {
+        p_Body.hasHeading = false;
+        return;
+    }
+
+    // Its turning speed, smoothed over ~80 ms as its speed is.
+    if (p_Body.hasHeading) {
+        const float s_Inst = coop::HeadingDiff(s_Heading, p_Body.heading) / p_Dt;
+        p_Body.turnRate += (s_Inst - p_Body.turnRate) * (1.f - std::exp(-p_Dt / 0.08f));
+    }
+
+    p_Body.heading = s_Heading;
+    p_Body.hasHeading = true;
+
+    const float s_Off = coop::HeadingDiff(s_Want, s_Heading);
+
+    if (m_Now - p_Body.since > 1.0) {
+        p_Body.turnOffMax = std::max(p_Body.turnOffMax, std::fabs(s_Off));
+        p_Body.turnOffSum += std::fabs(s_Off);
+        ++p_Body.turnCount;
+    }
+
+    const float s_Change = coop::TurnChange(s_Off, p_Body.turnRate);
+
+    if (std::fabs(s_Change) < 1e-3f)
+        return;
+
+    // A pair of pushes f, half a metre either side of its middle along u, across it (n): together
+    // they turn it at s_Change more (anticlockwise from above for a positive change), sized as the
+    // pull is for its speed: a body's turning is about a quarter as hard to change as its speed,
+    // for each metre of lever (lying, 1.8 m long).
+    constexpr float c_Lever = 0.5f;
+    constexpr float c_TurnPerPush = 0.27f / (2.f * c_Lever);
+    const float s_Dx = std::cos(s_Heading), s_Dy = std::sin(s_Heading);
+    const float f = s_Change * c_TurnPerPush * p_Gain * m_DragTurn;
+    const float z = p_Is.pos.z + m_PullLever;
+    const float4 s_AtA(p_Is.pos.x + s_Dx * c_Lever, p_Is.pos.y + s_Dy * c_Lever, z, 1.f);
+    const float4 s_AtB(p_Is.pos.x - s_Dx * c_Lever, p_Is.pos.y - s_Dy * c_Lever, z, 1.f);
+    const float4 s_PushA(-s_Dy * f, s_Dx * f, 0.f, 0.f);
+    const float4 s_PushB(s_Dy * f, -s_Dx * f, 0.f, 0.f);
+
+    for (uint32_t b = 0; b < std::min<uint32_t>(m_PullBoneCount, c_PullBones); ++b) {
+        Functions::ZRagdollHandler_ApplyImpulseOnRagdoll->Call(s_Ragdoll, s_AtA, s_PushA, b, false);
+        Functions::ZRagdollHandler_ApplyImpulseOnRagdoll->Call(s_Ragdoll, s_AtB, s_PushB, b, false);
+    }
 }
 
 void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf) {
@@ -4268,6 +4337,11 @@ void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p
         s_Body.hops = 0;
         s_Body.gapMax = s_Body.gapSum = 0.f;
         s_Body.gapCount = 0;
+        s_Body.turnAxis = -1;
+        s_Body.hasHeading = false;
+        s_Body.turnRate = 0.f;
+        s_Body.turnOffMax = s_Body.turnOffSum = 0.f;
+        s_Body.turnCount = 0;
     }
 
     // The drag's own speed (smoothed: the stream comes in steps).
@@ -4308,11 +4382,20 @@ void SdkWorld::LetGoBody(uint64_t p_Id) {
 
     if (m_Trace) {
         const auto& s_B = s_It->second;
-        char s_Gap[160] = "";
+        char s_Gap[320] = "";
 
         if (s_B.gapCount > 0)
-            std::snprintf(s_Gap, sizeof(s_Gap), " (it followed %.2f m behind on average, %.2f m at most, drag strength %.1f)",
+            std::snprintf(s_Gap, sizeof(s_Gap), " (it followed %.2f m behind on average, %.2f m at most, drag strength %.1f",
                 s_B.gapSum / static_cast<float>(s_B.gapCount), s_B.gapMax, m_DragStrength);
+
+        if (s_B.gapCount > 0 && s_B.turnCount > 0) {
+            char s_Turn[120];
+            std::snprintf(s_Turn, sizeof(s_Turn), "; it lay %.0f degrees off theirs on average, %.0f at most, drag turn %.1f)",
+                s_B.turnOffSum / static_cast<float>(s_B.turnCount) * 57.2958f, s_B.turnOffMax * 57.2958f, m_DragTurn);
+            strncat_s(s_Gap, s_Turn, _TRUNCATE);
+        }
+        else if (s_B.gapCount > 0)
+            strncat_s(s_Gap, m_DragTurn > 0.f ? "; its heading couldn't be read)" : "; not turned, drag turn 0)", _TRUNCATE);
 
         m_Trace(std::string("body: ") + s_B.actor->m_sActorName.c_str() + " let go of by the partner" + s_Gap);
     }
@@ -6069,6 +6152,7 @@ void SdkWorld::FindDoors() {
             s_Watched.object = s_Ref.m_pObj;
             s_Watched.type = static_cast<int32_t>(s_Action->m_eActionType);
             s_Watched.shared = (s_Watched.type & c_OwnSync) == 0;
+            s_Watched.target = s_Action->m_Object.m_pObj;
             strncpy_s(s_Watched.name, s_Action->m_sActionName.c_str() ? s_Action->m_sActionName.c_str() : "", _TRUNCATE);
             s_Place(s_Action->m_3dPromptPosition.m_entityRef, s_Watched);
             s_Place(s_Action->m_Object, s_Watched);
@@ -6110,8 +6194,10 @@ void SdkWorld::FindDoors() {
     QueryPerformanceCounter(&s_Start);
 
     ForEachSceneEntity([&](uint64_t p_Key, const ZEntityRef& p_Ref) {
-        if ((s_Single && p_Ref.QueryInterface(s_Single)) || (s_Double && p_Ref.QueryInterface(s_Double)))
-            m_Doors[p_Key] = { p_Ref, false, false };
+        if (s_Single && p_Ref.QueryInterface(s_Single))
+            m_Doors[p_Key] = { p_Ref, false, false, false };
+        else if (s_Double && p_Ref.QueryInterface(s_Double))
+            m_Doors[p_Key] = { p_Ref, false, false, true };
 
         if (const auto s_It = s_Actions.find(p_Ref.m_pObj); s_It != s_Actions.end() && s_It->second.key == 0) {
             s_It->second.key = Mix(p_Key, 0xAC71) | 1;
@@ -6158,11 +6244,50 @@ void SdkWorld::FindDoors() {
     for (auto& [s_Key, s_Door] : m_Doors)
         s_Door.known = ReadDoorOpen(s_Door.ref, s_Door.open);
 
-    // A door's own prompts are the door sync's.
-    for (auto& s_Watched : s_Watch)
-        for (const auto& [s_Key, s_Door] : m_Doors)
-            if (s_Door.ref.m_pObj == s_Watched.object)
+    // A door's own prompts are the door sync's. A prompt to open or close something that is none
+    // of the doors the door sync knows (a gate of another kind: Dartmoor's manor gate opened in one
+    // game and stayed shut in the other, 0.15.0 sync fix 12.9) is shared as a scripted action, or
+    // nothing would share it. One that acts on a door, or stands right at one, stays the door's.
+    size_t s_GateLike = 0;
+    {
+        constexpr int32_t c_DoorKinds = static_cast<int32_t>(EActionType::AT_OPENDOOR) | static_cast<int32_t>(EActionType::AT_CLOSEDOOR);
+        std::vector<coop::Vec3> s_DoorPlaces;
+        std::unordered_set<const void*> s_DoorObjects;
+
+        for (const auto& [s_Key, s_Door] : m_Doors) {
+            s_DoorObjects.insert(s_Door.ref.m_pObj);
+
+            if (const auto* s_Spatial = s_Door.ref.QueryInterface<ZSpatialEntity>()) {
+                const SMatrix s_M = s_Spatial->GetObjectToWorldMatrix();
+                s_DoorPlaces.push_back({ s_M.Trans.x, s_M.Trans.y, s_M.Trans.z });
+            }
+        }
+
+        for (auto& s_Watched : s_Watch) {
+            if (s_DoorObjects.contains(s_Watched.object) || (s_Watched.target && s_DoorObjects.contains(s_Watched.target))) {
                 s_Watched.shared = false;
+                continue;
+            }
+
+            const bool s_DoorKind = (s_Watched.type & c_DoorKinds) != 0 && (s_Watched.type & (c_OwnSync & ~c_DoorKinds)) == 0;
+
+            if (!s_DoorKind || !s_Watched.hasPos)
+                continue;
+
+            bool s_AtADoor = false;
+
+            for (const coop::Vec3& s_Place : s_DoorPlaces)
+                if (coop::Distance(s_Place, { s_Watched.pos[0], s_Watched.pos[1], s_Watched.pos[2] }) < 1.5f) {
+                    s_AtADoor = true;
+                    break;
+                }
+
+            if (!s_AtADoor) {
+                s_Watched.shared = true;
+                ++s_GateLike;
+            }
+        }
+    }
 
     {
         size_t s_Shared = 0;
@@ -6173,7 +6298,8 @@ void SdkWorld::FindDoors() {
         if (m_Trace)
             m_Trace("script: " + std::to_string(s_Watch.size() - s_Hackables) + " of the level's " + std::to_string(s_Actions.size()) +
                 " interactions found in the scene, " + std::to_string(s_Shared) + " of a kind that is shared with the partner (" +
-                std::to_string(s_Hackables) + " camera targets among them)" + (s_Hackable ? "" : "; the camera target type isn't in this game"));
+                std::to_string(s_Hackables) + " camera targets and " + std::to_string(s_GateLike) + " gates that aren't doors among them)" +
+                (s_Hackable ? "" : "; the camera target type isn't in this game"));
     }
 
     WorldScript::SetWatched(std::move(s_Watch));
@@ -6223,12 +6349,25 @@ void SdkWorld::CollectDoorChanges(std::vector<coop::ItemChange>& p_Out) {
             continue;
 
         // Only doors our 47 is right at: the ones it opened or closed. (NPCs open doors in both
-        // games on their own.)
-        if (s_Door.known && s_Open != s_Door.open && s_Distance < 2.5f) {
+        // games on their own.) A double door or gate from further off its middle: our 47 opens one
+        // of its wings, 2 m or more to the side (0.15.0 sync fix 12.9).
+        const float s_Reach = s_Door.wide ? 4.f : 2.5f;
+
+        if (s_Door.known && s_Open != s_Door.open && s_Distance >= s_Reach && m_Now - s_Door.untoldLoggedAt > 5.0) {
+            s_Door.untoldLoggedAt = m_Now;
+            CoopLog::Fmt(coop::LogLevel::Debug, "doors", "%s %s %.1f m from our 47: not told (ours only within %.1f m)",
+                s_Door.wide ? "a double door" : "a door", s_Open ? "opened" : "closed", s_Distance, s_Reach);
+        }
+
+        if (s_Door.known && s_Open != s_Door.open && s_Distance < s_Reach) {
             const float s_Side = s_M.YAxis.x * (s_Local.pos.x - s_Pos.x) + s_M.YAxis.y * (s_Local.pos.y - s_Pos.y);
             const uint8_t s_Flags = coop::ItemFlag_Door | (s_Open ? coop::ItemFlag_DoorOpen : 0) |
                 (s_Side > 0.f ? coop::ItemFlag_DoorFromFront : 0);
             p_Out.push_back({ s_Key, s_Flags, {} });
+
+            if (m_Trace)
+                m_Trace(std::string("door: ") + (s_Door.wide ? "a double door " : "a door ") + (s_Open ? "opened" : "closed") +
+                    " by our 47, told to the partner");
         }
 
         s_Door.open = s_Open;

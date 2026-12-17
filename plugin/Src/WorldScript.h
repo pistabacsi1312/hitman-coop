@@ -28,6 +28,7 @@ struct Watched {
     bool hasPos = false;
     float pos[3] {};
     float reach = 0.f;       // our 47 within this of it: our doing (0: the usual few metres)
+    void* target = nullptr;  // what it acts on (ZHM5Action::m_Object), if anything
     char name[40] {};
 };
 

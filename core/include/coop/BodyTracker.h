@@ -104,4 +104,29 @@ struct PullTuning {
 
 Vec3 PullChange(const Vec3& p_Is, const Vec3& p_Vel, const Vec3& p_Want, const Vec3& p_WantVel, bool p_Held, bool p_Drag);
 
+// ---- Turning a dragged body to lie as the partner's does ----------------------------------------
+// Pulled from its middle, a ragdoll swung round and round behind the stand-in (it has no hand
+// holding one end, as in the game's own drag). While the partner drags it, it is also turned: the
+// way its length lies on the ground (head to feet) is brought round to the way theirs lies, at a
+// limited rate, and any swinging is pushed against (0.15.0 sync fix 12.10).
+struct TurnTuning {
+    static constexpr float gain = 2.5f;      // rad/s wanted for each radian off
+    static constexpr float top = 2.f;        // rad/s at most
+    static constexpr float changeTop = 2.5f; // rad/s asked for in one frame
+    static constexpr float still = 0.08f;    // rad: close enough (about 5 degrees)
+    static constexpr float flatMin = 0.35f;  // the axis must lie at least this flat (|xy| of a unit axis)
+};
+
+// The body's own axis p_Axis (0 x, 1 y, 2 z) in the world.
+Vec3 AxisOf(const Quat& p_Rot, int p_Axis);
+// Which of its axes lies flattest (its length, for a body on the ground), or -1 if none is flat.
+int LyingAxis(const Quat& p_Rot);
+// The heading (radians, about the vertical) of that axis, false if it stands too upright to say.
+bool AxisHeading(const Quat& p_Rot, int p_Axis, float& p_Heading);
+// a - b, wrapped to -pi..pi.
+float HeadingDiff(float p_A, float p_B);
+// The change in turning speed (rad/s, about the vertical, anticlockwise from above) to push for:
+// towards the heading wanted, against whatever turning it already has.
+float TurnChange(float p_Off, float p_Rate);
+
 } // namespace coop

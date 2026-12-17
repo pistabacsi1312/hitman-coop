@@ -918,3 +918,83 @@ TEST(Bodies_MovedBodyStillEasesIntoPlace) {
     const Vec3 s_Rest = PullChange({ 0, 0, 0 }, { 0, 0, 0 }, { 0.05f, 0, 0 }, { 0, 0, 0 }, true, true);
     CHECK(std::fabs(s_Rest.x) < 1e-4f);
 }
+
+// ---- 0.15.0 sync fix 12.10: a dragged body lies the way the partner's does -----------------------
+namespace {
+coop::Quat Yaw(float p_Rad) { return { 0.f, 0.f, std::sin(p_Rad * 0.5f), std::cos(p_Rad * 0.5f) }; }
+// Lying on its back: rolled 90 degrees about its length (local x), then turned p_Rad about the
+// vertical. (Two of its axes lie flat then, its length and its width: either reads the turn.)
+coop::Quat Lying(float p_Rad) {
+    const coop::Quat r { std::sin(0.785398f), 0.f, 0.f, std::cos(0.785398f) }; // 90 deg about x
+    const coop::Quat y = Yaw(p_Rad);
+    // y * r (Hamilton): r first, then the turn.
+    return coop::Normalize({ y.w * r.x + y.x * r.w + y.y * r.z - y.z * r.y, y.w * r.y - y.x * r.z + y.y * r.w + y.z * r.x,
+        y.w * r.z + y.x * r.y - y.y * r.x + y.z * r.w, y.w * r.w - y.x * r.x - y.y * r.y - y.z * r.z });
+}
+}
+
+TEST(Bodies_TurnMathMatchesTheGame) {
+    using namespace coop;
+    // A turn of 30 degrees about the vertical: its x axis points 30 degrees round from x, anticlockwise.
+    const Vec3 x = AxisOf(Yaw(0.5236f), 0);
+    CHECK(std::fabs(x.x - 0.866f) < 1e-3f && std::fabs(x.y - 0.5f) < 1e-3f && std::fabs(x.z) < 1e-3f);
+    float h = 0.f;
+    CHECK(AxisHeading(Yaw(0.5236f), 0, h) && std::fabs(h - 0.5236f) < 1e-3f);
+    // Standing upright, z is no use as a heading; lying, the length is found and read.
+    CHECK(!AxisHeading(Yaw(0.3f), 2, h));
+    const int a = LyingAxis(Lying(1.f));
+    CHECK(a >= 0);
+    CHECK(AxisHeading(Lying(1.f), a, h));
+    float h2 = 0.f;
+    CHECK(AxisHeading(Lying(1.4f), a, h2) && std::fabs(HeadingDiff(h2, h) - 0.4f) < 1e-3f);
+    // Wrapped the short way round.
+    CHECK(std::fabs(HeadingDiff(3.0f, -3.0f) - (6.0f - 6.2831853f)) < 1e-4f);
+    CHECK(std::fabs(HeadingDiff(-3.0f, 3.0f) + (6.0f - 6.2831853f)) < 1e-4f);
+}
+
+// A rough model of a ragdoll turning on the ground (spin friction, each frame given alpha times the
+// change asked for), its turning speed measured over ~80 ms as the plugin does. 12.7: nothing
+// turned it, it swung on as it was set going. Now it comes round to the partner's heading and
+// stays there, also while their drag turns it.
+namespace {
+struct TurnRun { float settleOff = 0.f, overshoot = 0.f, followOff = 0.f; };
+TurnRun ModelTurn(float p_Alpha, float p_StartOff, float p_StartRate, bool p_Turned) {
+    const float dt = 1.f / 60.f;
+    float th = p_StartOff, w = p_StartRate, ws = p_StartRate, want = 0.f;
+    TurnRun r;
+
+    for (int i = 0; i < 60 * 8; ++i) {
+        const float t = i * dt;
+        if (t > 4.f && t < 6.f)
+            want += 0.6f * dt; // the partner rounds a corner
+        const float off = coop::HeadingDiff(want, th);
+        if (p_Turned)
+            w += p_Alpha * coop::TurnChange(off, ws) * 0.25f;
+        const float f = 1.5f * dt; // spin friction
+        w = std::fabs(w) <= f ? 0.f : w - std::copysign(f, w);
+        th += w * dt;
+        ws += (w - ws) * (1.f - std::exp(-dt / 0.08f));
+        if (t > 2.5f && t < 4.f)
+            r.settleOff = std::max(r.settleOff, std::fabs(coop::HeadingDiff(want, th)));
+        if (t > 4.5f && t < 6.f)
+            r.followOff = std::max(r.followOff, std::fabs(coop::HeadingDiff(want, th)));
+        if (t < 4.f && std::copysign(1.f, coop::HeadingDiff(want, th)) != std::copysign(1.f, p_StartOff == 0.f ? -p_StartRate : -p_StartOff))
+            r.overshoot = std::max(r.overshoot, std::fabs(coop::HeadingDiff(want, th)));
+    }
+
+    return r;
+}
+}
+
+TEST(Bodies_DraggedBodyTurnsToLieAsTheirsDoes) {
+    for (const float s_Alpha : { 0.5f, 1.f, 2.f }) {
+        // 2 rad off (115 degrees), and swinging the wrong way at 3 rad/s.
+        const TurnRun s_Run = ModelTurn(s_Alpha, 2.f, 3.f, true);
+        CHECK_MSG(s_Run.settleOff < 0.2f, "alpha %.1f: still %.2f rad off after 2.5 s", s_Alpha, s_Run.settleOff);
+        CHECK_MSG(s_Run.followOff < 0.45f, "alpha %.1f: %.2f rad behind the partner's turn", s_Alpha, s_Run.followOff);
+    }
+
+    // Without the turning, the model is the case seen: it ends wherever its swing left it.
+    const TurnRun s_Loose = ModelTurn(1.f, 2.f, 3.f, false);
+    CHECK_MSG(s_Loose.settleOff > 0.5f, "the loose body came round by itself in the model (%.2f rad)", s_Loose.settleOff);
+}

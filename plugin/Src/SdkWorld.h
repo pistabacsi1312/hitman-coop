@@ -302,6 +302,8 @@ public:
         ZEntityRef ref;
         bool open = false;
         bool known = false;
+        bool wide = false;           // a double door or gate: opened from further off its middle
+        double untoldLoggedAt = -100.0;
     };
     std::unordered_map<uint64_t, Door> m_Doors;
     bool m_DoorsFound = false;
@@ -365,6 +367,13 @@ public:
         // Held: how far behind the partner's drag it followed (logged when they let go).
         float gapMax = 0.f, gapSum = 0.f;
         int gapCount = 0;
+        // Held: turned to lie as the partner's body does (see coop::TurnChange). The axis of it
+        // that lies flat, chosen when the drag begins; its heading last frame; its turning speed.
+        int turnAxis = -1;
+        float heading = 0.f, turnRate = 0.f;
+        bool hasHeading = false;
+        float turnOffMax = 0.f, turnOffSum = 0.f;
+        int turnCount = 0;
     };
     std::unordered_map<uint64_t, MovedBody> m_MovedBodies;
     // Test: 0 as it should, 2 hidden as before (moved bodies hidden, drags not followed).
@@ -378,8 +387,10 @@ public:
     float m_PullLever = 0.15f;
     uint32_t m_PullBoneCount = 12;
     float m_DragStrength = 1.5f; // [bodies] drag_strength: pushes on a body the partner drags (1 = 12.6's)
+    float m_DragTurn = 1.0f;     // [bodies] drag_turn: how hard it is turned to lie as theirs does (0: not turned, as 12.9)
     bool CanMoveBodies() const;
     float PullBody(MovedBody& p_Body, float p_Dt);
+    void TurnBody(MovedBody& p_Body, const coop::Transform& p_Is, float p_Dt, float p_Gain);
     void HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf);
     void LetGoBody(uint64_t p_Id);
     // Unseen to our AI (the switch the stand-in has): a body that lies elsewhere in the partner's
@@ -562,6 +573,7 @@ public:
     std::string BodyProbeStart(const std::string& p_Arg);
     void SetBodyMoveMode(int p_Mode) { m_BodyMoveMode = p_Mode; m_BodiesStuck = false; }
     void SetDragStrength(float p_Strength) { m_DragStrength = std::clamp(p_Strength, 0.5f, 3.f); }
+    void SetDragTurn(float p_Turn) { m_DragTurn = std::clamp(p_Turn, 0.f, 3.f); }
     std::string DescribeVictims() const;
     // Test: puts our 47 that far behind the nearest standing NPC, facing the same way (ready to subdue).
     std::string StepBehindNearestNpc(float p_Distance, bool p_Loneliest = false);
