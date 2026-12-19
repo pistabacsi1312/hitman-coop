@@ -3763,3 +3763,98 @@ TEST(Spot12_GuardThatSpottedTheClientThereIsTheirs) {
     CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000),
               "the guard that spotted the client stayed the host's");
 }
+
+// ---- 0.15.0 sync fix 12.11: a calm claim the host doesn't take up isn't run by both games --------
+// Mendoza: the client's game claimed NPCs for things in its own game (one turned sick, one came to
+// look); the host kept them, and both games ran them for the claim's 40 s: 14-38 m apart.
+namespace {
+int ClientRanAfterClaim(const char* p_Why, double p_For) {
+    Duo d(71);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 6.f, 0.f, 0.f };    // in its face
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 20.f, 0.f, 1.f }; // further off
+    d.host.SetLocalPlayerState(InCombat());
+    d.Start();
+
+    if (!d.StepUntilSynced(2.0))
+        return -1;
+
+    FightOn(d, 0x1000, 2.0);
+
+    if (!d.clientWorld.puppets.count(0x1000))
+        return -2;
+
+    d.client.ClaimNpc(0x1000, d.t, 40.0, p_Why);
+
+    // Run there at once (the host's answer isn't in yet), as before.
+    d.Step(0.3);
+
+    if (d.clientWorld.puppets.count(0x1000))
+        return -3;
+
+    // The host keeps it (it fights the host up close); counted from 3 s after the claim.
+    FightOn(d, 0x1000, 2.7);
+    return FightOn(d, 0x1000, p_For - 3.0);
+}
+}
+
+TEST(Spot12_CalmClaimTheHostKeepsIsAPuppetAgain) {
+    // Turned sick in the client's game: run there a moment, then a puppet again.
+    const int s_Sick = ClientRanAfterClaim("is in our game's Actorsick", 12.0);
+    CHECK_MSG(s_Sick == 0, "the client's game still ran it for %d steps after the host kept it", s_Sick);
+    const int s_Look = ClientRanAfterClaim("is in our game's Investigate_Curious", 12.0);
+    CHECK(s_Look == 0);
+
+    // It spotted the client's 47 there: kept running there (made a puppet mid-arrest, one crashed).
+    const int s_Spotted = ClientRanAfterClaim("is in our game's Spotted", 12.0);
+    CHECK_MSG(s_Spotted > 0, "a guard after the client's 47 was made a puppet again");
+}
+
+// ---- 0.15.0 sync fix 12.12: the sync check names the targets, and where each is in both games ----
+// "Player 2 didn't see Tamara Vidal": the logs had no NPC names, so which NPC she was, and what each
+// game did with her, couldn't be told.
+TEST(Check12_SyncCheckTellsWhereEachTargetIs) {
+    Duo d(73);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+
+    for (FakeWorld* w : { &d.hostWorld, &d.clientWorld }) {
+        w->targets = { 0x1002, 0x1005 };
+        w->names[0x1002] = "Tamara Vidal";
+        w->names[0x1005] = "Don Archibald Yates";
+        w->names[0x1003] = "Diana Burnwood";
+    }
+
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(16.0);
+
+    // All well: both targets in the same place, a debug line.
+    auto s_Report = d.client.Status().npcCheck;
+    CHECK_MSG(s_Report.targets.find("0000000000001002 (Tamara Vidal): in the same place, here a puppet") != std::string::npos,
+        "targets: %s", s_Report.targets.c_str());
+    CHECK(s_Report.targets.find("(Don Archibald Yates): in the same place") != std::string::npos);
+    CHECK(!HasLogLine(d.clientWorld, "INFO check: targets:"));
+
+    // Tamara walks off in the client's game (her puppet won't stay put), and Yates isn't in the
+    // mission there: told at info, by name.
+    d.clientWorld.unplaceable.insert(0x1002);
+    d.clientWorld.npcs[0x1002].xf.pos = d.clientWorld.npcs[0x1002].xf.pos + Vec3 { 30.f, 0.f, 0.f };
+    d.clientWorld.npcs.erase(0x1005);
+    d.Step(21.0);
+
+    s_Report = d.client.Status().npcCheck;
+    CHECK_MSG(s_Report.targets.find("(Tamara Vidal): ") != std::string::npos && s_Report.targets.find("m apart, here let go") != std::string::npos,
+        "targets: %s", s_Report.targets.c_str());
+    CHECK_MSG(s_Report.targets.find("(Don Archibald Yates): only in the partner's game") != std::string::npos, "targets: %s",
+        s_Report.targets.c_str());
+    CHECK(HasLogLine(d.clientWorld, "INFO check: targets: 0000000000001002 (Tamara Vidal)"));
+    CHECK(HasLogLine(d.clientWorld, "(Don Archibald Yates) only in the partner's game"));
+    CHECK(HasLogLine(d.clientWorld, "0000000000001002 (Tamara Vidal) doesn't stay where it is put"));
+    CHECK(HasLogLine(d.hostWorld, "INFO check: targets: 0000000000001002 (Tamara Vidal)"));
+    CHECK(HasLogLine(d.hostWorld, "(Don Archibald Yates): only in our game"));
+}

@@ -267,6 +267,12 @@ public:
     // The mission's targets (contract targets).
     std::unordered_set<uint64_t> targets;
     bool IsTarget(uint64_t p_Id) const override { return targets.count(p_Id) != 0; }
+    // NPC names, for the logs.
+    std::unordered_map<uint64_t, std::string> names;
+    std::string NpcName(uint64_t p_Id) const override {
+        const auto s_It = names.find(p_Id);
+        return s_It != names.end() ? s_It->second : std::string();
+    }
 
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override {
         ScanBodies();

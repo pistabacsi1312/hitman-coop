@@ -255,6 +255,9 @@ void SdkWorld::OnSceneCleared() {
     m_PinnedItems.clear();
     m_PeerHeldItems.clear();
     m_Bodies.clear();
+    m_HiddenByGame.clear();
+    m_Postures.Clear();
+    m_ReplayWatchKey = 0;
     m_PeerBodiesHeld.clear();
     m_MovedBodies.clear();
     m_DownForPartner.clear();
@@ -288,6 +291,8 @@ void SdkWorld::OnSceneCleared() {
     m_GlowColoured = 0;
     m_GlowColouredAt = -100.0;
     m_NpcsById.clear();
+    m_NpcNames.clear();
+    m_TargetIds.clear();
     // m_Scene and m_SceneLoading stay: the next scene's LoadScene may already have run.
 }
 
@@ -1175,6 +1180,7 @@ void SdkWorld::UpdatePoses() {
     UpdateStandInItem();
     FlushNpcPins();
     UpdateScriptSync();
+    FlushPeerScriptPins();
     RetryPeerScriptPins();
     NoteNpcTable();
 
@@ -2203,7 +2209,17 @@ bool SdkWorld::PacifyForPartner(ZActor* p_Actor) {
 // The game's own flag for the mission's targets (as the marks and the target assist read it).
 bool SdkWorld::IsTarget(uint64_t p_Id) const {
     const auto s_Actor = m_NpcsById.find(p_Id);
-    return s_Actor != m_NpcsById.end() && s_Actor->second && s_Actor->second->m_bContractTarget;
+
+    if (s_Actor != m_NpcsById.end() && s_Actor->second)
+        return s_Actor->second->m_bContractTarget;
+
+    // Not in the mission here (yet): as last seen.
+    return m_TargetIds.count(p_Id) != 0;
+}
+
+std::string SdkWorld::NpcName(uint64_t p_Id) const {
+    const auto s_It = m_NpcNames.find(p_Id);
+    return s_It != m_NpcNames.end() ? s_It->second : std::string();
 }
 
 bool SdkWorld::LineOfSight(const coop::Vec3& p_From, const coop::Vec3& p_To) const {
@@ -2981,12 +2997,19 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
         if (!s_Actor || s_Actor == m_PartnerActor || !s_Entry.m_entityRef || !s_Entry.m_entityRef->GetType())
             continue;
 
+        const uint64_t s_Id = s_Entry.m_entityRef->GetType()->m_nEntityID;
+
+        // Names and targets, for the logs (enabled or not; one id shared by two: the first one's).
+        if (s_IdCount[s_Id] == 1 && !m_NpcNames.count(s_Id) && s_Actor->m_sActorName.c_str())
+            m_NpcNames.emplace(s_Id, s_Actor->m_sActorName.c_str());
+
+        if (s_Actor->m_bContractTarget)
+            m_TargetIds.insert(s_Id);
+
         if (!s_Actor->m_bEnabled) {
             ++s_Disabled;
             continue;
         }
-
-        const uint64_t s_Id = s_Entry.m_entityRef->GetType()->m_nEntityID;
 
         if (s_IdCount[s_Id] > 1) {
             ++s_Shared;
@@ -4259,7 +4282,18 @@ void SdkWorld::TurnBody(MovedBody& p_Body, const coop::Transform& p_Is, float p_
 
     float s_Want = 0.f, s_Heading = 0.f;
 
-    if (!coop::AxisHeading(p_Body.want.rot, p_Body.turnAxis, s_Want) || !coop::AxisHeading(p_Is.rot, p_Body.turnAxis, s_Heading)) {
+    if (p_Body.turnBlind || !coop::AxisHeading(p_Body.want.rot, p_Body.turnAxis, s_Want) || !coop::AxisHeading(p_Is.rot, p_Body.turnAxis, s_Heading)) {
+        p_Body.hasHeading = false;
+        return;
+    }
+
+    if (!p_Body.hasHeading && p_Body.turnPushed == 0.f)
+        p_Body.turnFirstHeading = s_Heading;
+
+    // Pushed round 0.6 s and it reads as turned less than 2 degrees: its facing isn't updated while
+    // it is dragged, and turning it blind only swings it. Left alone for this drag.
+    if (p_Body.turnPushed > 0.6f && std::fabs(coop::HeadingDiff(s_Heading, p_Body.turnFirstHeading)) < 0.035f) {
+        p_Body.turnBlind = true;
         p_Body.hasHeading = false;
         return;
     }
@@ -4285,6 +4319,8 @@ void SdkWorld::TurnBody(MovedBody& p_Body, const coop::Transform& p_Is, float p_
 
     if (std::fabs(s_Change) < 1e-3f)
         return;
+
+    p_Body.turnPushed += p_Dt;
 
     // A pair of pushes f, half a metre either side of its middle along u, across it (n): together
     // they turn it at s_Change more (anticlockwise from above for a positive change), sized as the
@@ -4342,6 +4378,8 @@ void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p
         s_Body.turnRate = 0.f;
         s_Body.turnOffMax = s_Body.turnOffSum = 0.f;
         s_Body.turnCount = 0;
+        s_Body.turnPushed = 0.f;
+        s_Body.turnBlind = false;
     }
 
     // The drag's own speed (smoothed: the stream comes in steps).
@@ -4388,7 +4426,9 @@ void SdkWorld::LetGoBody(uint64_t p_Id) {
             std::snprintf(s_Gap, sizeof(s_Gap), " (it followed %.2f m behind on average, %.2f m at most, drag strength %.1f",
                 s_B.gapSum / static_cast<float>(s_B.gapCount), s_B.gapMax, m_DragStrength);
 
-        if (s_B.gapCount > 0 && s_B.turnCount > 0) {
+        if (s_B.gapCount > 0 && s_B.turnBlind)
+            strncat_s(s_Gap, "; its facing isn't updated by the game while dragged: not turned)", _TRUNCATE);
+        else if (s_B.gapCount > 0 && s_B.turnCount > 0) {
             char s_Turn[120];
             std::snprintf(s_Turn, sizeof(s_Turn), "; it lay %.0f degrees off theirs on average, %.0f at most, drag turn %.1f)",
                 s_B.turnOffSum / static_cast<float>(s_B.turnCount) * 57.2958f, s_B.turnOffMax * 57.2958f, m_DragTurn);
@@ -5075,7 +5115,12 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::ItemChange>& p_Out) {
         coop::BodyScan s_Scan;
         s_Scan.xf = s_Xf;
         s_Scan.dragFlag = s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped;
-        s_Scan.hiddenFlag = s_Actor->m_bBodyHidden;
+
+        // Taken out again (dragged off): the game's "put away" no longer holds.
+        if (s_Actor->m_bIsBeingDragged)
+            m_HiddenByGame.erase(s_Id);
+
+        s_Scan.hiddenFlag = s_Actor->m_bBodyHidden || m_HiddenByGame.count(s_Id) != 0;
         s_Scan.partnersHands = s_Actor == m_RemoteVictim;
         s_Scan.beingPulled = m_MovedBodies.count(s_Id) != 0;
         s_Scan.downForPartner = m_DownForPartner.count(s_Id) != 0;
@@ -7331,6 +7376,14 @@ std::string SdkWorld::DescribeNpcIds() const {
 }
 
 std::vector<uint64_t> SdkWorld::NpcsNamedIn(const std::string& p_EventJson, size_t p_Max) const {
+    return NamedIn(p_EventJson, p_Max, false);
+}
+
+std::vector<uint64_t> SdkWorld::BodiesNamedIn(const std::string& p_EventJson) const {
+    return NamedIn(p_EventJson, 4, true);
+}
+
+std::vector<uint64_t> SdkWorld::NamedIn(const std::string& p_EventJson, size_t p_Max, bool p_Bodies) const {
     std::vector<uint64_t> s_Out;
 
     if (!m_InScene || m_NpcsById.empty())
@@ -7371,11 +7424,50 @@ std::vector<uint64_t> SdkWorld::NpcsNamedIn(const std::string& p_EventJson, size
 
         ZActor* s_Actor = FindNpc(s_It->second);
 
-        if (s_Actor && s_Actor != m_PartnerActor && !ActorDown(s_Actor) && std::find(s_Out.begin(), s_Out.end(), s_It->second) == s_Out.end())
+        if (s_Actor && s_Actor != m_PartnerActor && ActorDown(s_Actor) == p_Bodies && std::find(s_Out.begin(), s_Out.end(), s_It->second) == s_Out.end())
             s_Out.push_back(s_It->second);
     }
 
     return s_Out;
+}
+
+// Our game says a body was put away (BodyHidden: in a container, a closet, the water). The body's
+// own "hidden" flag isn't always set for it (Mendoza, a container: never), so the scan told it to
+// the partner as only moved, and their game left it lying by the container: the next player who
+// came by dumped it a second time (0.15.0 sync fix 12.11). Now the scan takes the game's word.
+void SdkWorld::OnGameBodyHidden(const std::string& p_EventJson) {
+    std::vector<uint64_t> s_Ids = BodiesNamedIn(p_EventJson);
+
+    // Not known by its repository id (or the crowd shares it): by its name, among the bodies.
+    if (s_Ids.empty()) {
+        const size_t s_At = p_EventJson.find("\"ActorName\":\"");
+
+        if (s_At != std::string::npos) {
+            const size_t s_Start = s_At + 13;
+            const std::string s_Name = p_EventJson.substr(s_Start, p_EventJson.find('"', s_Start) - s_Start);
+
+            for (const auto& [s_Id, s_Actor] : m_NpcsById)
+                if (s_Actor && ActorDown(s_Actor) && s_Name == s_Actor->m_sActorName.c_str())
+                    s_Ids.push_back(s_Id);
+
+            if (s_Ids.size() > 1)
+                s_Ids.clear(); // two bodies of that name: neither
+        }
+    }
+
+    for (const uint64_t s_Id : s_Ids) {
+        // One the partner put away (applied here): theirs to tell, not ours.
+        if (const auto s_It = m_Bodies.find(s_Id); s_It != m_Bodies.end() && s_It->second.peerHidden)
+            continue;
+
+        m_HiddenByGame.insert(s_Id);
+
+        if (m_Trace) {
+            ZActor* s_Actor = FindNpc(s_Id);
+            m_Trace(std::string("body: ") + (s_Actor ? s_Actor->m_sActorName.c_str() : std::to_string(s_Id)) +
+                " put away by our 47 (the game says so), told to the partner at the next look");
+        }
+    }
 }
 
 void SdkWorld::OnOwnShot() {
@@ -7445,12 +7537,68 @@ void SdkWorld::UpdateScriptSync() {
     }
 }
 
+// A pin the partner's 47 set off: held a moment first (see coop::PostureFilter), so a posture of
+// theirs (sitting down on a bench, standing up) isn't done here, where it took OUR 47 to the bench.
 void SdkWorld::ApplyPeerScriptPin(const std::string& p_Text) {
     unsigned long long s_Key = 0;
     unsigned s_Pin = 0, s_Bits = 0;
     int s_Kind = 0;
 
     if (std::sscanf(p_Text.c_str(), "%llu %u %d %u", &s_Key, &s_Pin, &s_Kind, &s_Bits) < 2 || !m_InScene || !WorldScript::Shared())
+        return;
+
+    if (!m_Postures.Add({ s_Key, s_Pin, s_Kind, s_Bits, m_Now }))
+        BlackBox::Note("script", "the partner's %s of %016llx: that interaction moved our 47 before, not done here", WorldScript::PinName(s_Pin).c_str(), s_Key);
+}
+
+// The partner's pins held long enough: done here, or dropped (a posture); and our 47 watched a
+// moment after each, in case one moves it all the same.
+void SdkWorld::FlushPeerScriptPins() {
+    coop::Transform s_Local;
+    const bool s_Have = m_InScene && GetLocalAvatar(s_Local);
+
+    // Moved by what we just did for the partner: more than 2 m in one frame (no 47 runs that).
+    if (m_ReplayWatchKey && s_Have && m_ReplayHeroKnown && m_Now < m_ReplayWatchUntil) {
+        const float s_Jump = coop::Distance(s_Local.pos, m_ReplayHeroLast);
+
+        if (s_Jump > 2.f) {
+            m_Postures.Block(m_ReplayWatchKey);
+
+            if (m_Trace) {
+                char s_Text[220];
+                std::snprintf(s_Text, sizeof(s_Text), "script: our 47 was moved %.1f m when the partner's interaction %016llx was done here: "
+                    "never done here again this mission", s_Jump, static_cast<unsigned long long>(m_ReplayWatchKey));
+                m_Trace(s_Text);
+            }
+
+            m_ReplayWatchKey = 0;
+        }
+    }
+
+    m_ReplayHeroLast = s_Local.pos;
+    m_ReplayHeroKnown = s_Have;
+
+    if (!m_InScene)
+        return;
+
+    m_PinsDue.clear();
+    m_PinsDropped.clear();
+    m_Postures.Due(m_Now, m_PinsDue, m_PinsDropped);
+
+    for (const uint64_t s_Key : m_PinsDropped)
+        if (m_Trace) {
+            std::string s_Name;
+            const auto s_Ref = m_ScriptRefs.find(s_Key);
+            m_Trace("script: the partner's 47 sat down or stood up at an interaction (its start and end at once): not done here, our 47 stays put" +
+                std::string(s_Ref == m_ScriptRefs.end() ? " (not in this game anyway)" : ""));
+        }
+
+    for (const auto& s_Pin : m_PinsDue)
+        FirePeerScriptPin(s_Pin.key, s_Pin.pin, s_Pin.kind, s_Pin.bits);
+}
+
+void SdkWorld::FirePeerScriptPin(uint64_t s_Key, uint32_t s_Pin, int s_Kind, uint32_t s_Bits) {
+    if (!m_InScene || !WorldScript::Shared())
         return;
 
     const auto s_Ref = m_ScriptRefs.find(s_Key);
@@ -7478,6 +7626,10 @@ void SdkWorld::ApplyPeerScriptPin(const std::string& p_Text) {
     }
 
     WorldScript::EndReplay();
+
+    // Watched for 3 s: did that move our 47?
+    m_ReplayWatchKey = s_Key;
+    m_ReplayWatchUntil = m_Now + 3.0;
 
     if (m_Trace)
         m_Trace("script: the partner set off " + WorldScript::PinName(s_Pin) + " of '" + s_Name + "': done here too");

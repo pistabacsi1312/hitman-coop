@@ -8,6 +8,7 @@
 #include <unordered_set>
 
 #include "coop/BodyTracker.h"
+#include "coop/PinFilter.h"
 #include "coop/HeldItems.h"
 #include "coop/Session.h"
 
@@ -98,6 +99,7 @@ public:
         m_ResendOwnOnly = p_OwnOnly;
     }
     bool IsTarget(uint64_t p_Id) const override;
+    std::string NpcName(uint64_t p_Id) const override;
     void OnPeerChat(const std::string& p_Text, bool p_Quick) override;
     void OnPeerMark(uint64_t p_Id, const coop::Vec3& p_Pos, uint8_t p_Kind) override;
 
@@ -374,6 +376,10 @@ public:
         bool hasHeading = false;
         float turnOffMax = 0.f, turnOffSum = 0.f;
         int turnCount = 0;
+        // The game may not update a dragged body's facing at all (Mendoza: the same angle all
+        // along every drag): turned 0.6 s and its heading didn't move, it isn't turned blind.
+        float turnFirstHeading = 0.f, turnPushed = 0.f;
+        bool turnBlind = false;
     };
     std::unordered_map<uint64_t, MovedBody> m_MovedBodies;
     // Test: 0 as it should, 2 hidden as before (moved bodies hidden, drags not followed).
@@ -387,7 +393,7 @@ public:
     float m_PullLever = 0.15f;
     uint32_t m_PullBoneCount = 12;
     float m_DragStrength = 1.5f; // [bodies] drag_strength: pushes on a body the partner drags (1 = 12.6's)
-    float m_DragTurn = 1.0f;     // [bodies] drag_turn: how hard it is turned to lie as theirs does (0: not turned, as 12.9)
+    float m_DragTurn = 0.0f;     // [bodies] drag_turn: how hard it is turned to lie as theirs does (0: not turned; see TurnBody)
     bool CanMoveBodies() const;
     float PullBody(MovedBody& p_Body, float p_Dt);
     void TurnBody(MovedBody& p_Body, const coop::Transform& p_Is, float p_Dt, float p_Gain);
@@ -511,7 +517,16 @@ public:
         uint32_t bits = 0;
     };
     std::vector<PendingPin> m_PendingPins;
+    coop::PostureFilter m_Postures;        // the partner's pins, held a moment (see ApplyPeerScriptPin)
+    std::vector<coop::HeldPin> m_PinsDue;
+    std::vector<uint64_t> m_PinsDropped;
+    uint64_t m_ReplayWatchKey = 0;         // the partner's interaction done here last, watched a moment
+    double m_ReplayWatchUntil = 0.0;
+    coop::Vec3 m_ReplayHeroLast {};
+    bool m_ReplayHeroKnown = false;
     void UpdateScriptSync();
+    void FlushPeerScriptPins();
+    void FirePeerScriptPin(uint64_t p_Key, uint32_t p_Pin, int p_Kind, uint32_t p_Bits);
     void ApplyPeerScriptPin(const std::string& p_Text);
     void RetryPeerScriptPins();
     double m_NextNpcTable = 0.0;
@@ -540,6 +555,9 @@ public:
     // The NPCs, up and about, that one of the game's own events names (by repository id): our
     // game's AI is doing something with them. At most p_Max.
     std::vector<uint64_t> NpcsNamedIn(const std::string& p_EventJson, size_t p_Max = 6) const;
+    std::vector<uint64_t> BodiesNamedIn(const std::string& p_EventJson) const;
+    std::vector<uint64_t> NamedIn(const std::string& p_EventJson, size_t p_Max, bool p_Bodies) const;
+    void OnGameBodyHidden(const std::string& p_EventJson);
     // Calm NPCs in earshot of something our 47 threw since the last call.
     std::vector<uint64_t> TakeNoiseClaims();
     // Our 47 fired a weapon: the shot and where it lands are noises (see TakeNoiseClaims).
@@ -686,6 +704,7 @@ private:
     // Where things our 47 threw are flying and landing: NPCs in earshot are ours to run.
     std::vector<coop::Vec3> m_NoiseSpots;
     // Each NPC's repository id (the game's own events name NPCs by it), and back.
+    std::unordered_set<uint64_t> m_HiddenByGame; // bodies our game said were put away (its BodyHidden event)
     mutable std::unordered_map<std::string, uint64_t> m_NpcByRepo;
     mutable double m_NpcByRepoAt = -100.0;
     mutable size_t m_NpcByRepoFor = 0;
@@ -833,6 +852,10 @@ private:
     void* m_PartnerGlowOn = nullptr;
 
     mutable std::unordered_map<uint64_t, ZActor*> m_NpcsById;
+    // Every actor's name and whether it is a target, kept for those not in the mission yet too (for
+    // the logs: the sync check names the targets and the NPCs in one game only). Per scene.
+    mutable std::unordered_map<uint64_t, std::string> m_NpcNames;
+    mutable std::unordered_set<uint64_t> m_TargetIds;
     mutable std::unordered_map<uint64_t, int> m_IdCountScratch; // kept to avoid reallocating every scan
     // What the NPC list leaves out (told in the log when it changes, at most every 10 s): actors
     // sharing an id (never synced), and disabled ones (not in the mission yet).

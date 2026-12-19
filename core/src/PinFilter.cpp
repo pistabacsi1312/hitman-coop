@@ -1,5 +1,7 @@
 #include "coop/PinFilter.h"
 
+#include <cmath>
+
 #include <algorithm>
 
 namespace coop {
@@ -81,6 +83,63 @@ void PinFilter::Clear() {
     m_QuietUntil.clear();
     m_Pending.clear();
     m_Repeating = 0;
+}
+
+bool PostureFilter::Add(const HeldPin& p_Pin) {
+    if (Blocked(p_Pin.key))
+        return false;
+
+    Group* s_Group = nullptr;
+
+    for (auto& [s_Key, s_G] : m_Groups)
+        if (s_Key == p_Pin.key && p_Pin.at - s_G.first < PostureTuning::hold) {
+            s_Group = &s_G;
+            break;
+        }
+
+    if (!s_Group) {
+        m_Groups.push_back({ p_Pin.key, Group {} });
+        s_Group = &m_Groups.back().second;
+        s_Group->first = p_Pin.at;
+    }
+
+    if (p_Pin.pin == PostureTuning::started)
+        s_Group->startedAt = p_Pin.at;
+    else if (p_Pin.pin == PostureTuning::completed)
+        s_Group->completedAt = p_Pin.at;
+
+    s_Group->pins.push_back(p_Pin);
+    return true;
+}
+
+void PostureFilter::Due(double p_Now, std::vector<HeldPin>& p_Out, std::vector<uint64_t>& p_Dropped) {
+    for (auto s_It = m_Groups.begin(); s_It != m_Groups.end();) {
+        const Group& s_G = s_It->second;
+
+        if (p_Now - s_G.first < PostureTuning::hold) {
+            ++s_It;
+            continue;
+        }
+
+        const bool s_Posture = s_G.startedAt >= 0.0 && s_G.completedAt >= 0.0 &&
+            std::abs(s_G.startedAt - s_G.completedAt) <= PostureTuning::together;
+
+        if (s_Posture)
+            p_Dropped.push_back(s_It->first);
+        else
+            p_Out.insert(p_Out.end(), s_G.pins.begin(), s_G.pins.end());
+
+        s_It = m_Groups.erase(s_It);
+    }
+}
+
+size_t PostureFilter::Held() const {
+    size_t s_Count = 0;
+
+    for (const auto& [s_Key, s_G] : m_Groups)
+        s_Count += s_G.pins.size();
+
+    return s_Count;
 }
 
 } // namespace coop

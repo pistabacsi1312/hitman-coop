@@ -998,3 +998,82 @@ TEST(Bodies_DraggedBodyTurnsToLieAsTheirsDoes) {
     const TurnRun s_Loose = ModelTurn(1.f, 2.f, 3.f, false);
     CHECK_MSG(s_Loose.settleOff > 0.5f, "the loose body came round by itself in the model (%.2f rad)", s_Loose.settleOff);
 }
+
+// ---- 0.15.0 sync fix 12.11: the partner sitting down doesn't sit our 47 down --------------------
+// The pins of Player 2's interactions in Mendoza, as Player 2's log has them (times in s).
+namespace {
+using Pins = std::vector<std::pair<double, uint32_t>>;
+
+// Fed in, then run on until all is due; returns the pins done here, and the interactions dropped.
+std::vector<coop::HeldPin> RunPins(coop::PostureFilter& f, uint64_t p_Key, const Pins& p_Pins, std::vector<uint64_t>& p_Dropped) {
+    std::vector<coop::HeldPin> s_Out;
+    size_t i = 0;
+    const double s_End = p_Pins.back().first + 1.0;
+
+    for (double t = p_Pins.front().first; t < s_End; t += 1.0 / 60.0) {
+        while (i < p_Pins.size() && p_Pins[i].first <= t) {
+            f.Add({ p_Key, p_Pins[i].second, 0, 0, p_Pins[i].first });
+            ++i;
+        }
+
+        f.Due(t, s_Out, p_Dropped);
+    }
+
+    return s_Out;
+}
+
+constexpr uint32_t c_Started = 0x7b2baf46, c_Completed = 0xb809decd;
+}
+
+TEST(Script_PartnerSittingDownIsntDoneHere) {
+    coop::PostureFilter f;
+    std::vector<uint64_t> s_Dropped;
+
+    // 16:19:16 sat down on the bench, 16:19:40 stood up: Started, Completed and d3852fa2 at once.
+    auto s_Done = RunPins(f, 7, { { 16.459, c_Started }, { 16.459, c_Completed }, { 16.4595, 0xd3852fa2 } }, s_Dropped);
+    CHECK(s_Done.empty());
+    CHECK(s_Dropped.size() == 1 && s_Dropped[0] == 7);
+    s_Done = RunPins(f, 7, { { 40.121, c_Started }, { 40.121, c_Completed }, { 40.1215, 0xd3852fa2 } }, s_Dropped);
+    CHECK(s_Done.empty());
+    CHECK(s_Dropped.size() == 2);
+    CHECK(f.Held() == 0);
+}
+
+TEST(Script_PartnersSwitchIsStillDoneHere) {
+    coop::PostureFilter f;
+    std::vector<uint64_t> s_Dropped;
+
+    // 16:14:25, five pins over 0.4 s: all done here, in order.
+    const Pins s_Lever = { { 25.948, 0xd3852fa2 }, { 25.9481, c_Started }, { 26.218, 0x74ac6561 }, { 26.2181, 0x65b54393 }, { 26.313, c_Completed } };
+    auto s_Done = RunPins(f, 9, s_Lever, s_Dropped);
+    CHECK(s_Dropped.empty());
+    CHECK_MSG(s_Done.size() == s_Lever.size(), "%zu of %zu done", s_Done.size(), s_Lever.size());
+
+    for (size_t i = 0; i < s_Done.size() && i < s_Lever.size(); ++i)
+        CHECK(s_Done[i].pin == s_Lever[i].second);
+
+    // 16:25:46, seven pins over 2.4 s: all done here.
+    const Pins s_Hold = { { 46.683, 0xd3852fa2 }, { 47.544, c_Started }, { 47.999, 0x03ab55f7 }, { 48.311, 0x9aa2044d },
+        { 48.624, 0xeda534db }, { 48.653, 0x74ac6561 }, { 49.092, c_Completed } };
+    s_Done = RunPins(f, 11, s_Hold, s_Dropped);
+    CHECK(s_Dropped.empty());
+    CHECK(s_Done.size() == s_Hold.size());
+
+    // Held only a moment: the first is done here 0.2 s after it came.
+    coop::PostureFilter g;
+    g.Add({ 3, 0xd3852fa2, 0, 0, 10.0 });
+    std::vector<coop::HeldPin> s_Out;
+    g.Due(10.15, s_Out, s_Dropped);
+    CHECK(s_Out.empty());
+    g.Due(10.21, s_Out, s_Dropped);
+    CHECK(s_Out.size() == 1);
+}
+
+TEST(Script_InteractionThatMovedOur47IsBlocked) {
+    coop::PostureFilter f;
+    f.Block(5);
+    CHECK(!f.Add({ 5, 0x74ac6561, 0, 0, 1.0 }));
+    CHECK(f.Add({ 6, 0x74ac6561, 0, 0, 1.0 }));
+    f.Clear();
+    CHECK(f.Add({ 5, 0x74ac6561, 0, 0, 1.0 })); // a new mission
+}

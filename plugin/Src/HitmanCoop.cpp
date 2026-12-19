@@ -687,9 +687,9 @@ void HitmanCoop::LoadSettings() {
     // How hard a body the partner drags is pushed along here (1.0 = as in 12.6; 1.5 by default; 0.5
     // to 3.0). If a dragged body trails their stand-in, raise it; if it jerks or tumbles, lower it.
     m_World.SetDragStrength(static_cast<float>(GetSettingDouble("bodies", "drag_strength", 1.5)));
-    // How hard that body is turned to lie the way theirs does (1.0 by default; 0 = not turned).
-    // Turning too slowly or swinging past: raise or lower it.
-    m_World.SetDragTurn(static_cast<float>(GetSettingDouble("bodies", "drag_turn", 1.0)));
+    // How hard that body is turned to lie the way theirs does (0 = not turned, the default: in
+    // Mendoza the game didn't update a dragged body's facing, so it could only be turned blind).
+    m_World.SetDragTurn(static_cast<float>(GetSettingDouble("bodies", "drag_turn", 0.0)));
     m_HudScale = std::clamp(static_cast<float>(GetSettingDouble("general", "hud_scale", 1.0)), 0.75f, 1.75f);
     m_HudOpacity = std::clamp(static_cast<float>(GetSettingDouble("general", "hud_opacity", 0.45)), 0.f, 1.f);
     m_ShowCompass = GetSettingBool("general", "show_compass", false);
@@ -2759,6 +2759,10 @@ DEFINE_PLUGIN_DETOUR(
 
         if (s_Name == "Pacify" || s_Name == "Kill")
             m_World.NotePacified(s_Json, s_Name == "Pacify");
+
+        // A body put away by our 47 (see SdkWorld::OnGameBodyHidden).
+        if (s_Name == "BodyHidden")
+            m_World.OnGameBodyHidden(s_Json);
 
         // Every event of our own game, in the flight recorder (the start of it: who, what).
         {

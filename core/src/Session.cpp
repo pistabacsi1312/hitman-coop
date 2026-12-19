@@ -1,5 +1,7 @@
 #include "coop/Session.h"
 
+#include <cstring>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -307,6 +309,17 @@ void Session::ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds, const char
         }
     }
 
+    // Client: a claim for something calm in our game (it turned sick, it came to look at a
+    // noise) is held here only a moment if the host keeps the NPC (see HoldsHere).
+    if (m_Role == SessionRole::Client) {
+        const bool s_Calm = p_Why && (std::strstr(p_Why, "sick") || std::strstr(p_Why, "Sick") || std::strstr(p_Why, "Curious"));
+
+        if (!s_Calm)
+            m_CalmClaimSince.erase(p_Id);
+        else if (!Claimed(p_Id))
+            m_CalmClaimSince[p_Id] = p_Now;
+    }
+
     const bool s_New = !Claimed(p_Id);
     double& s_Until = m_ClaimedUntil[p_Id];
     s_Until = std::max(s_Until, p_Now + p_Seconds);
@@ -343,6 +356,7 @@ void Session::ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds, const char
     std::erase_if(m_ClaimedUntil, [&](const auto& p_Claim) { return p_Claim.second < p_Now - 10.0; });
     std::erase_if(m_ClaimYieldedUntil, [&](const auto& p_Yield) { return p_Yield.second < p_Now - 10.0; });
     std::erase_if(m_ClaimToldUntil, [&](const auto& p_Claim) { return p_Claim.second < p_Now - 10.0; });
+    std::erase_if(m_CalmClaimSince, [&](const auto& p_Calm) { return !Claimed(p_Calm.first); });
 }
 
 void Session::SendChat(const std::string& p_Text, bool p_Quick) {
@@ -1371,7 +1385,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
 
                 if (!s_Claim.bySight || s_New)
-                    Log(LogLevel::Debug, "npc", "%016llx claimed by the client's game for %.1f s%s", static_cast<unsigned long long>(s_Claim.id),
+                    Log(LogLevel::Debug, "npc", "%s claimed by the client's game for %.1f s%s", Who(s_Claim.id).c_str(),
                         s_Claim.tenths / 10.0, s_Claim.bySight ? " (it can see the client's 47)" : "");
             }
 
@@ -2200,9 +2214,33 @@ bool Session::Streaming(uint64_t p_Id) const {
 // positions are arriving. A knocked out one lies where it fell in each game. One the partner runs
 // but doesn't send (not in their mission yet: pooled NPCs come in at different times) keeps its
 // own AI here; made a puppet with no positions it stood frozen or slid on its last orders.
+// Whether our game keeps running this NPC's AI itself for now, though the partner's game owns it:
+// our 47 is on it, or our game claimed it. Client, a calm claim (it turned sick, it came to look
+// at a noise): only for 2 s, the time the host takes to hand it over. Kept by the host past that,
+// it is a puppet again: before, both games ran it for the claim's 40 s and it walked off 14-38 m
+// apart (Mendoza, 0.15.0 sync fix 12.11). A claim for its going after our 47 (spotted, a fight, an
+// arrest) is kept: one made a puppet mid-arrest froze and crashed the game.
+std::string Session::Who(uint64_t p_Id) const {
+    char s_Id[24];
+    std::snprintf(s_Id, sizeof(s_Id), "%016llx", static_cast<unsigned long long>(p_Id));
+    const std::string s_Name = m_World.NpcName(p_Id);
+    return s_Name.empty() ? std::string(s_Id) : std::string(s_Id) + " (" + s_Name + ")";
+}
+
+bool Session::HoldsHere(uint64_t p_Id) const {
+    if (!InContact(p_Id))
+        return false;
+
+    if (m_Role != SessionRole::Client || OwnerOf(p_Id) == MyOwner() || (p_Id == m_ContactId && m_LastTick < m_ContactUntil))
+        return true;
+
+    const auto s_It = m_CalmClaimSince.find(p_Id);
+    return s_It == m_CalmClaimSince.end() || m_LastTick - s_It->second < m_Config.calmClaimGrace;
+}
+
 void Session::ReconcilePuppets() {
     for (const auto& s_Npc : Npcs()) {
-        const bool s_Want = s_Npc.Alive() && !KnockedOut(s_Npc) && OwnerOf(s_Npc.id) != MyOwner() && !InContact(s_Npc.id) &&
+        const bool s_Want = s_Npc.Alive() && !KnockedOut(s_Npc) && OwnerOf(s_Npc.id) != MyOwner() && !HoldsHere(s_Npc.id) &&
             Streaming(s_Npc.id) && !Unfollowing(s_Npc.id);
         const bool s_Is = m_Puppeted.count(s_Npc.id) != 0;
 
@@ -2215,19 +2253,20 @@ void Session::ReconcilePuppets() {
         }
         else {
             // Why, for the log: the partner's stream for it stopped (all else still wanted it).
-            const bool s_Stale = s_Npc.Alive() && !KnockedOut(s_Npc) && OwnerOf(s_Npc.id) != MyOwner() && !InContact(s_Npc.id);
+            const bool s_Let = s_Npc.Alive() && !KnockedOut(s_Npc) && OwnerOf(s_Npc.id) != MyOwner() && !HoldsHere(s_Npc.id);
+            const bool s_Stale = s_Let && !Unfollowing(s_Npc.id);
             m_LogCount.staleReleased += s_Stale ? 1 : 0;
             ++m_LogCount.puppetsOff;
-            Log(LogLevel::Debug, "npc", "%016llx runs its own AI again: %s", static_cast<unsigned long long>(s_Npc.id),
-                s_Stale ? "no positions from the partner for 5 s" : !s_Npc.Alive() ? "dead" : KnockedOut(s_Npc) ? "knocked out" :
-                InContact(s_Npc.id) ? "our 47 is on it" : "ours to run now");
+            Log(LogLevel::Debug, "npc", "%s runs its own AI again: %s", Who(s_Npc.id).c_str(),
+                s_Stale ? "no positions from the partner for 5 s" : s_Let ? "it doesn't stay where it is put" : !s_Npc.Alive() ? "dead" :
+                KnockedOut(s_Npc) ? "knocked out" : HoldsHere(s_Npc.id) ? "our 47 is on it" : "ours to run now");
             m_Puppeted.erase(s_Npc.id);
             m_World.ClearNpcPose(s_Npc.id);
             m_Puppets.erase(s_Npc.id);
         }
 
         if (s_Want) {
-            Log(LogLevel::Debug, "npc", "%016llx is a puppet of the partner's game now", static_cast<unsigned long long>(s_Npc.id));
+            Log(LogLevel::Debug, "npc", "%s is a puppet of the partner's game now", Who(s_Npc.id).c_str());
             m_PuppetedAt[s_Npc.id] = m_TickNow;
         }
 
@@ -2257,6 +2296,7 @@ void Session::ReleasePuppets() {
     m_SawUsLast.clear();
     m_ClaimedUntil.clear();
     m_ClaimYieldedUntil.clear();
+    m_CalmClaimSince.clear();
     m_ClaimToldUntil.clear();
     m_ContactId = 0;
     m_ContactUntil = -1.0;
@@ -2995,10 +3035,81 @@ void Session::FinishNpcCheck(double p_Now) {
     std::sort(s_Worst.begin(), s_Worst.end(), [](const Off& a, const Off& b) { return a.distance > b.distance; });
 
     for (size_t i = 0; i < std::min<size_t>(s_Worst.size(), 6); ++i) {
-        char s_Line[160];
-        std::snprintf(s_Line, sizeof(s_Line), "%s%016llx %.1f m (%s)", i ? "; " : "", static_cast<unsigned long long>(s_Worst[i].id),
-            s_Worst[i].distance, s_Worst[i].why.c_str());
-        r.worst += s_Line;
+        char s_Line[48];
+        std::snprintf(s_Line, sizeof(s_Line), " %.1f m (", s_Worst[i].distance);
+        r.worst += (i ? "; " : "") + Who(s_Worst[i].id) + s_Line + s_Worst[i].why + ")";
+    }
+
+    // The mission's targets, each told every check: where it is in both games, and what each game
+    // does with it. ("Player 2 didn't see Tamara Vidal" couldn't be told from the logs: no NPC had a
+    // name in them. 0.15.0 sync fix 12.12.) And which NPCs are in one game only.
+    bool s_TargetOff = false;
+    {
+        std::unordered_map<uint64_t, const NpcCheckEntry*> s_Theirs;
+        std::vector<uint64_t> s_Ids;
+
+        for (const auto& s_Entry : m_CheckIn.npcs) {
+            s_Theirs[s_Entry.id] = &s_Entry;
+
+            if (m_World.IsTarget(s_Entry.id))
+                s_Ids.push_back(s_Entry.id);
+        }
+
+        for (const auto& [s_Id, s_Npc] : s_Ours)
+            if (!s_Theirs.count(s_Id) && m_World.IsTarget(s_Id))
+                s_Ids.push_back(s_Id);
+
+        std::sort(s_Ids.begin(), s_Ids.end());
+
+        for (const uint64_t s_Id : s_Ids) {
+            const auto s_Mine = s_Ours.find(s_Id);
+            const auto s_There = s_Theirs.find(s_Id);
+            const bool s_Here = s_Mine != s_Ours.end(), s_ThereToo = s_There != s_Theirs.end();
+            const bool s_Runs = OwnerOf(s_Id) == MyOwner();
+            const char* s_Role = !s_Here ? "" : s_Runs ? "we run it" : m_Puppeted.count(s_Id) ? "here a puppet" :
+                Unfollowing(s_Id) ? "here let go: it didn't stay where it was put, our AI runs it a while" :
+                HoldsHere(s_Id) ? "here our 47 is on it" : "here our AI runs it";
+            std::string s_Where;
+
+            if (!s_ThereToo) {
+                s_Where = "only in our game (not in the mission in the partner's)";
+                s_TargetOff = true;
+            } else if (!s_Here) {
+                s_Where = "only in the partner's game (not in the mission here)";
+                s_TargetOff = true;
+            } else {
+                const bool s_TheirsUp = (s_There->second->flags & NpcCheck_Alive) && !(s_There->second->flags & NpcCheck_Pacified);
+                const bool s_MineUp = s_Mine->second->Alive() && !KnockedOut(*s_Mine->second);
+                const float s_D = Distance(s_Mine->second->xf.pos, s_There->second->pos);
+                char s_Buf[64];
+
+                if (s_TheirsUp != s_MineUp)
+                    std::snprintf(s_Buf, sizeof(s_Buf), "%s here, %s there", s_MineUp ? "up" : "down", s_TheirsUp ? "up" : "down");
+                else
+                    std::snprintf(s_Buf, sizeof(s_Buf), s_D < 1.f ? "in the same place" : "%.1f m apart", s_D);
+
+                s_Where = s_Buf;
+                s_TargetOff = s_TargetOff || s_TheirsUp != s_MineUp || s_D > 5.f;
+            }
+
+            r.targets += (r.targets.empty() ? "" : "; ") + Who(s_Id) + ": " + s_Where + (*s_Role ? std::string(", ") + s_Role : "");
+        }
+
+        // Up to 4 of each that are in one game only, named.
+        std::string s_One;
+        size_t s_Told = 0;
+
+        for (const auto& s_Entry : m_CheckIn.npcs)
+            if (!s_Ours.count(s_Entry.id) && s_Told++ < 4)
+                s_One += (s_One.empty() ? "" : ", ") + Who(s_Entry.id) + " only in the partner's game";
+
+        s_Told = 0;
+
+        for (const auto& [s_Id, s_Npc] : s_Ours)
+            if (!s_Theirs.count(s_Id) && s_Told++ < 4)
+                s_One += (s_One.empty() ? "" : ", ") + Who(s_Id) + " only in ours";
+
+        r.oneGameOnly = s_One;
     }
 
     m_LastCheck = r;
@@ -3008,6 +3119,12 @@ void Session::FinishNpcCheck(double p_Now) {
         "%zu only in ours, %zu alive in one and down in the other%s%s%s",
         r.compared, r.same, r.fewMetres, r.outOfPlace, r.onlyTheirs, r.onlyOurs, r.lifeDiffers, r.complete ? "" : " (part of the check was lost)",
         r.worst.empty() ? "" : ". Worst: ", r.worst.c_str());
+
+    if (!r.oneGameOnly.empty())
+        Log(s_Level, "check", "in one game only: %s", r.oneGameOnly.c_str());
+
+    if (!r.targets.empty())
+        Log(s_TargetOff ? LogLevel::Info : LogLevel::Debug, "check", "targets: %s", r.targets.c_str());
 
     // The whole list, for chasing one NPC (trace only: a few hundred lines).
     if (m_World.LogEnabled(LogLevel::Trace))
@@ -3046,8 +3163,8 @@ void Session::MeasurePuppetDrift() {
             m_UnfollowingUntil[s_Npc.id] = m_TickNow + s_For;
             s_It->second.offPlace = 0;
             ++m_LogCount.unfollowing;
-            Log(LogLevel::Info, "npc", "%016llx doesn't stay where it is put (%.1f m off): its own AI runs it here for %.0f s",
-                static_cast<unsigned long long>(s_Npc.id), s_Drift, s_For);
+            Log(LogLevel::Info, "npc", "%s doesn't stay where it is put (%.1f m off): its own AI runs it here for %.0f s",
+                Who(s_Npc.id).c_str(), s_Drift, s_For);
         }
     }
 }

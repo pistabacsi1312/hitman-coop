@@ -112,6 +112,8 @@ public:
     // One of the mission's targets (a contract target): its death must reach both games, whoever's
     // game runs it, or the mission can't be finished in one of them.
     virtual bool IsTarget(uint64_t /*p_Id*/) const { return false; }
+    // The NPC's name in the game ("Tamara Vidal"), for the logs; empty if unknown.
+    virtual std::string NpcName(uint64_t /*p_Id*/) const { return {}; }
     // The partner's chat line or quick message, and an NPC (id) or place (id 0) they marked
     // (p_Kind: MarkKind_*, MarkKind_Remove when they took it back).
     virtual void OnPeerChat(const std::string& /*p_Text*/, bool /*p_Quick*/) {}
@@ -190,6 +192,8 @@ struct SessionConfig {
     // game's AI left it, a few metres from where the partner has it, until the first placings take
     // (Dartmoor: one let go 0.55 s after a hand-over, 12.5 m off, and 20-31 m apart for 20 s).
     double unfollowGrace = 2.5;
+    // Client: a calm claim (sick, curious) the host doesn't take up holds the NPC here this long.
+    double calmClaimGrace = 2.0;
     // A death is told once the NPC has read as dead this long (a knock-out reads as dead at first,
     // until the game's Pacify event comes: told as a death, the partner's game killed it), or
     // deathConfirmDown for one already known knocked out or dead at first sight. It is a game's to
@@ -273,6 +277,8 @@ struct NpcSyncReport {
     size_t onlyOurs = 0;
     size_t lifeDiffers = 0;    // alive in one game, dead or knocked out in the other
     std::string worst;         // the worst few, with why
+    std::string targets;       // the mission's targets: where each is, in both games
+    std::string oneGameOnly;   // NPCs in one game only (a few, named)
 };
 
 struct SessionStatus {
@@ -759,6 +765,9 @@ private:
         return s_It != m_ClaimedUntil.end() && m_LastTick < s_It->second;
     }
     bool InContact(uint64_t p_Id) const { return p_Id != 0 && ((p_Id == m_ContactId && m_LastTick < m_ContactUntil) || Claimed(p_Id)); }
+    bool HoldsHere(uint64_t p_Id) const;
+    std::string Who(uint64_t p_Id) const; // "0123456789abcdef (Tamara Vidal)": its id and, if known, its name
+    std::unordered_map<uint64_t, double> m_CalmClaimSince; // client: calm claims (see HoldsHere), since when
     double m_NextNpcPoseSend = 0.0;
     uint32_t m_PuppetFrame = 0;
     std::vector<uint64_t> m_PoseIds;

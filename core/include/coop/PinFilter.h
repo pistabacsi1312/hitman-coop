@@ -75,4 +75,50 @@ private:
     uint32_t m_Repeating = 0;
 };
 
+// ---- The partner's interactions, before they are done here ---------------------------------------
+// Replayed here, some of them make OUR 47 do it: Player 2 sat down on a bench in Mendoza (to blend
+// in), the bench was set off here too, and Player 1's 47 was taken from the stairs to sit on it
+// (0.15.0 sync fix 12.11). A posture (sitting down, standing up) sets off its Started and Completed
+// at the same instant; a switch, a valve, a lever take 0.4-1.5 s between them (every one in the
+// logs). So the partner's pins are held a moment, by interaction: one whose Started and Completed
+// came together is dropped whole. One that moved our 47 anyway is blocked for the mission.
+struct HeldPin {
+    uint64_t key = 0;
+    uint32_t pin = 0;
+    int kind = 0;
+    uint32_t bits = 0;
+    double at = 0.0;
+};
+
+struct PostureTuning {
+    static constexpr double hold = 0.2;      // s a partner's pin waits before it is done here
+    static constexpr double together = 0.1;  // s: Started and Completed this close: a posture
+    static constexpr uint32_t started = 0x7b2baf46;   // CRC32 "Started"
+    static constexpr uint32_t completed = 0xb809decd; // CRC32 "Completed"
+};
+
+class PostureFilter {
+public:
+    // A pin the partner's 47 set off (false: dropped at once, its interaction is blocked).
+    bool Add(const HeldPin& p_Pin);
+    // The pins held long enough, in the order they came; p_Dropped: interactions dropped whole
+    // as postures (once each).
+    void Due(double p_Now, std::vector<HeldPin>& p_Out, std::vector<uint64_t>& p_Dropped);
+    // It moved our 47 when done here: never again this mission.
+    void Block(uint64_t p_Key) { m_Blocked[p_Key] = true; }
+    bool Blocked(uint64_t p_Key) const { return m_Blocked.count(p_Key) != 0; }
+    void Clear() { m_Groups.clear(); m_Blocked.clear(); }
+    size_t Held() const;
+
+private:
+    struct Group {
+        double first = 0.0;
+        double startedAt = -1.0, completedAt = -1.0;
+        std::vector<HeldPin> pins;
+    };
+
+    std::vector<std::pair<uint64_t, Group>> m_Groups; // in the order they began
+    std::unordered_map<uint64_t, bool> m_Blocked;
+};
+
 } // namespace coop
