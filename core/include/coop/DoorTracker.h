@@ -5,6 +5,8 @@ namespace coop {
 
 struct DoorTuning {
     static constexpr double settle = 1.5; // s a door gets to do what the partner's game asked of it
+    static constexpr float shotFrom = 40.f;     // m: a lock or a door our 47 may have shot from there
+    static constexpr double shotOpens = 15.0;   // s after its lock gave up that a door opening is still that shot's
 };
 
 struct DoorState {
@@ -13,6 +15,10 @@ struct DoorState {
     bool changed = false;       // opened or closed since the mission began: told again to a partner who comes back
     bool byNpc = false;         // stands open for an NPC our game runs
     double settleUntil = -1.0;  // asked to open or close for the partner, not seen done yet
+    bool locked = false;
+    bool lockKnown = false;
+    bool unlocked = false;      // its lock gave up in one of the two games (shot, picked, a key card), told or heard
+    double unlockedAt = -100.0;
 };
 
 enum class DoorTold {
@@ -47,6 +53,50 @@ inline bool DoorNews(DoorState& p_Door, bool p_Open, double p_Now) {
     }
 
     return p_Open != p_Door.open;
+}
+
+// Its lock as the game has it now (0.15.0 sync fix 20). True: it gave up here with our 47 about (shot,
+// picked, a card): told to the partner, whose door stayed locked. Further off it is the level's script,
+// which runs in both games. Locked again (each script's own): not told again later either.
+inline bool LockNews(DoorState& p_Door, bool p_Locked, float p_From47, double p_Now) {
+    const bool s_Gave = p_Door.lockKnown && p_Door.locked && !p_Locked && p_From47 < DoorTuning::shotFrom;
+    p_Door.locked = p_Locked;
+    p_Door.lockKnown = true;
+
+    if (p_Locked)
+        p_Door.unlocked = false;
+
+    if (s_Gave) {
+        p_Door.unlocked = true;
+        p_Door.unlockedAt = p_Now;
+    }
+
+    return s_Gave;
+}
+
+// Our 47 opened it and it isn't locked here: whatever let it through (a lockpick, a card, a lock that gave
+// up before the doors were found), the partner is told once that it is unlocked, or it would stay
+// shut for them the next time (0.15.0 sync fix 21).
+inline bool UnlockedByOpening(DoorState& p_Door, bool p_Opened, bool p_Readable, bool p_Locked) {
+    if (!p_Opened || !p_Readable || p_Locked || p_Door.unlocked)
+        return false;
+
+    p_Door.unlocked = true;
+    return true;
+}
+
+// The partner's lock gave up. True: ours has to be undone.
+inline bool PeerUnlock(DoorState& p_Door, bool p_Readable, bool p_Locked) {
+    p_Door.unlocked = true;
+    p_Door.locked = false;
+    p_Door.lockKnown = p_Readable;
+    return p_Readable && p_Locked;
+}
+
+// Opened with nobody at it, not by an NPC either: one our 47 shot open from further off (its lock
+// gave up a moment ago, or it burst), told as ours. Any other is the script's, the same in both games.
+inline bool ShotOpen(const DoorState& p_Door, bool p_Open, bool p_Burst, float p_From47, double p_Now) {
+    return p_Open && p_From47 < DoorTuning::shotFrom && (p_Burst || p_Now - p_Door.unlockedAt < DoorTuning::shotOpens);
 }
 
 // Whose change it was, taken as known. p_By47: our 47 is at the door. p_ByOurNpc / p_ByPuppet: the

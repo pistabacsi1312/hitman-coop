@@ -1,6 +1,7 @@
 // The plugin's game-side decisions, run here without the game: what is told of bodies (dragging,
 // dumping, putting away), the stand-in's held items, the script sync's repeat filter.
 
+#include "coop/HandProps.h"
 #include "coop/DoorTracker.h"
 #include "TestFramework.h"
 #include "coop/BodyTracker.h"
@@ -1177,4 +1178,171 @@ TEST(Doors15_OnlyOursAreTold) {
 
     // Already so: nothing to do.
     CHECK(!PeerDoor(g, false, true, false, 2.0));
+}
+
+TEST(Doors20_LockShotOpenIsTold) {
+    using namespace coop;
+    DoorState a, b; // a: the player who shoots the lock; b: the partner's game
+    CHECK(!LockNews(a, true, 8.f, 0.0)); // found locked: no news
+    CHECK(!LockNews(b, true, 30.f, 0.0));
+    CHECK(!DoorNews(a, false, 0.0));
+    CHECK(!DoorNews(b, false, 0.0));
+
+    CHECK(LockNews(a, false, 8.f, 10.0));
+    CHECK(!LockNews(a, false, 8.f, 10.1)); // once
+    CHECK(PeerUnlock(b, true, true));
+
+    // The lock there may take a frame more: at worst told back once, and that asks nothing of a.
+    LockNews(b, true, 30.f, 10.2);
+    LockNews(b, false, 30.f, 10.3);
+    CHECK(!PeerUnlock(a, true, false));
+    CHECK(!LockNews(a, false, 8.f, 10.4));
+
+    // It swings open 8 m away with nobody at it: that shot's, told and done there.
+    CHECK(DoorNews(a, true, 11.0));
+    CHECK(ShotOpen(a, true, false, 8.f, 11.0));
+    CHECK(WhoseDoor(a, true, ShotOpen(a, true, false, 8.f, 11.0), false, false) == DoorTold::Ours);
+    CHECK(PeerDoor(b, true, true, false, 11.0));
+    CHECK(!DoorNews(b, true, 11.5));
+}
+
+TEST(Doors20_ScriptsLocksStayTheScripts) {
+    using namespace coop;
+    DoorState d;
+    LockNews(d, true, 90.f, 0.0);
+    CHECK(!LockNews(d, false, 90.f, 1.0)); // far from our 47
+    CHECK(!d.unlocked);
+    CHECK(!ShotOpen(d, true, false, 10.f, 2.0));   // nobody shot it
+    CHECK(ShotOpen(d, true, true, 10.f, 2.0));     // burst
+    CHECK(!ShotOpen(d, true, true, 60.f, 2.0));    // burst out of our reach
+    CHECK(!ShotOpen(d, false, true, 10.f, 2.0));   // shutting isn't a shot's doing
+
+    // Locks again: a partner who comes back isn't told of the old unlock.
+    LockNews(d, true, 5.f, 3.0);
+    CHECK(LockNews(d, false, 5.f, 4.0));
+    CHECK(d.unlocked);
+    CHECK(!ShotOpen(d, true, false, 5.f, 30.0));   // long after
+    LockNews(d, true, 5.f, 31.0);
+    CHECK(!d.unlocked);
+}
+
+TEST(Doors20_UnlockNeverAskedOfADoorWithoutALock) {
+    using namespace coop;
+    DoorState d;
+    CHECK(!PeerUnlock(d, false, false));
+    CHECK(!PeerUnlock(d, false, true));
+    CHECK(!PeerUnlock(d, true, false)); // already open
+    CHECK(PeerUnlock(d, true, true));
+}
+
+TEST(Doors21_OpenedWithALockpick) {
+    using namespace coop;
+    // The lock gives up under the pick: told at once, and opening the door has nothing to add.
+    DoorState a;
+    LockNews(a, true, 1.f, 0.0);
+    CHECK(LockNews(a, false, 1.f, 5.0));
+    CHECK(!UnlockedByOpening(a, true, true, false));
+
+    // It had given up before the doors were found: told by the opening, once.
+    DoorState b;
+    LockNews(b, false, 1.f, 0.0);
+    CHECK(!UnlockedByOpening(b, false, true, false)); // closing says nothing
+    CHECK(!UnlockedByOpening(b, true, false, false)); // no lock to speak of
+    CHECK(!UnlockedByOpening(b, true, true, true));   // still locked behind our 47: as it is
+    CHECK(UnlockedByOpening(b, true, true, false));
+    CHECK(!UnlockedByOpening(b, true, true, false));
+
+    // There: undone if it is locked, nothing if it isn't.
+    DoorState c;
+    LockNews(c, true, 40.f, 0.0);
+    CHECK(PeerUnlock(c, true, true));
+}
+
+namespace {
+coop::Transform At(float x, float y, float z) {
+    coop::Transform s_Xf;
+    s_Xf.pos = { x, y, z };
+    s_Xf.rot = { 0.f, 0.f, 0.f, 1.f };
+    return s_Xf;
+}
+}
+
+TEST(HandProps21_UmbrellaShownInTheHand) {
+    using namespace coop;
+    HandProp u;
+    const Vec3 far { 5.f, 0.f, 0.f }, spot { 0.f, 0.f, 0.f };
+    const Transform hand = At(0.2f, -0.3f, 1.2f);
+
+    CHECK(WatchHandProp(u, false, hand, far, 0.0) == PropNews::None);  // hidden, 47 on its way
+    CHECK(WatchHandProp(u, false, hand, spot, 1.0) == PropNews::None);
+    CHECK(WatchHandProp(u, true, hand, spot, 1.1) == PropNews::None);  // shown: not told on a flicker
+    CHECK(WatchHandProp(u, true, hand, spot, 1.5) == PropNews::Held);
+    CHECK(WatchHandProp(u, true, hand, spot, 1.6) == PropNews::None);
+    CHECK(WatchHandProp(u, true, At(0.2f, -0.25f, 1.2f), spot, 1.7) == PropNews::Moved);
+    CHECK(WatchHandProp(u, true, At(0.2f, -0.25f, 1.2f), spot, 6.0) == PropNews::Moved); // told again now and then
+    CHECK(WatchHandProp(u, false, hand, spot, 7.0) == PropNews::None);
+    CHECK(WatchHandProp(u, false, hand, spot, 7.4) == PropNews::Gone);
+    CHECK(WatchHandProp(u, false, hand, spot, 9.0) == PropNews::None);
+
+    // And again the next time.
+    WatchHandProp(u, true, hand, spot, 10.0);
+    CHECK(WatchHandProp(u, true, hand, spot, 10.4) == PropNews::Held);
+}
+
+TEST(HandProps21_FurnitureIsLeftAlone) {
+    using namespace coop;
+    HandProp table, leaning, ground;
+    const Vec3 spot { 0.f, 0.f, 0.f };
+
+    // A bar table right beside 47: always shown there.
+    for (double t = 0.0; t < 5.0; t += 0.1)
+        CHECK(WatchHandProp(table, true, At(0.5f, 0.f, 0.9f), spot, t) == PropNews::None);
+
+    // Something on the ground that comes on (a marker): not in a hand.
+    WatchHandProp(ground, false, At(0.f, 0.f, 0.f), spot, 0.0);
+    for (double t = 0.1; t < 2.0; t += 0.1)
+        CHECK(WatchHandProp(ground, true, At(0.f, 0.f, 0.05f), spot, t) == PropNews::None);
+
+    // Leaning by the wall and taken up: held; put back: gone.
+    CHECK(WatchHandProp(leaning, true, At(0.8f, 0.2f, 0.5f), spot, 0.0) == PropNews::None);
+    WatchHandProp(leaning, true, At(0.2f, -0.2f, 1.1f), spot, 1.0);
+    CHECK(WatchHandProp(leaning, true, At(0.2f, -0.2f, 1.1f), spot, 1.4) == PropNews::Held);
+    WatchHandProp(leaning, true, At(0.8f, 0.2f, 0.5f), spot, 2.0);
+    CHECK(WatchHandProp(leaning, true, At(0.8f, 0.2f, 0.5f), spot, 2.4) == PropNews::Gone);
+    CHECK(WatchHandProp(leaning, true, At(0.8f, 0.2f, 0.5f), spot, 3.0) == PropNews::None);
+}
+
+TEST(HandProps21_TextThereAndBack) {
+    using namespace coop;
+    uint64_t s_Key = 0;
+    bool s_Held = false;
+    Transform s_At, s_Out;
+    s_At.pos = { -123.456f, 78.9f, -3.2f };
+    s_At.rot = { 0.5f, -0.5f, 0.5f, 0.5f };
+    CHECK(SplitHandProp(JoinHandProp(0xFEDCBA9876543211ull, &s_At), s_Key, s_Held, s_Out));
+    CHECK(s_Key == 0xFEDCBA9876543211ull && s_Held);
+    CHECK(Distance(s_At.pos, s_Out.pos) < 0.002f);
+    CHECK(std::fabs(s_Out.rot.y + 0.5f) < 0.001f);
+    CHECK(SplitHandProp(JoinHandProp(42, nullptr), s_Key, s_Held, s_Out) && s_Key == 42 && !s_Held);
+
+    for (const char* s_Bad : { "", "x", "0 -", "5", "5 1 2 3", "5 1 2 3 0 0 0 0", "5 nan 2 3 0 0 0 1", "5 1e9 0 0 0 0 0 1", "5 1 2 3 0 0 0 9", "5 --" })
+        CHECK(!SplitHandProp(s_Bad, s_Key, s_Held, s_Out));
+
+    CHECK(!SplitHandProp(std::string(5000, '1'), s_Key, s_Held, s_Out));
+}
+
+TEST(HandProps21_KeptFarAwayUntilUsed) {
+    using namespace coop;
+    // Parked at the level's origin (taken as shown there, nobody looks) and brought into the hand.
+    HandProp u;
+    const Vec3 spot { 100.f, 50.f, 3.f };
+    const Transform hand = At(100.2f, 49.8f, 4.2f);
+    CHECK(WatchHandProp(u, true, At(0.f, 0.f, 0.f), spot, 0.0) == PropNews::None);
+    WatchHandProp(u, true, hand, spot, 1.0);
+    CHECK(WatchHandProp(u, true, hand, spot, 1.4) == PropNews::Held);
+
+    // 47 walks off and leaves it hanging there: out of its hands.
+    const Vec3 away { 103.f, 50.f, 3.f };
+    WatchHandProp(u, true, hand, away, 2.0);
+    CHECK(WatchHandProp(u, true, hand, away, 2.4) == PropNews::Gone);
 }

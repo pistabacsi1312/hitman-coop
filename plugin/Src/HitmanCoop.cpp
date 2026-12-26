@@ -298,8 +298,10 @@ static constexpr int c_LatePriority = 96;
 void HitmanCoop::OnFrameLate(const SGameUpdateEvent&) {
     std::lock_guard s_Lock(m_SessionMutex);
 
-    if (m_Session && m_Session->Active() && m_FrameStatus.synced)
+    if (m_Session && m_Session->Active() && m_FrameStatus.synced) {
         m_World.PlaceStrayPuppets();
+        m_World.HoldPeerProps();
+    }
 }
 
 HitmanCoop::~HitmanCoop() {

@@ -200,10 +200,19 @@ void SdkWorld::OnSceneCleared() {
         m_HandSlot.weapon = s_HandWeapon;
         m_BackSlot = BackSlot();
         m_BackSlot.wanted = s_Back;
+        const std::string s_LeftHand = m_LeftSlot.wanted;
+        m_LeftSlot = LeftSlot();
+        m_LeftSlot.wanted = s_LeftHand;
     }
     m_BackItem.clear();
     m_BackItemSent.clear();
     m_BackItemSentAt = -100.0;
+    m_LeftItem.clear();
+    m_LeftItemSent.clear();
+    m_LeftItemSentAt = -100.0;
+    m_HandsLogged.clear();
+    m_HandsProven = false;
+    ForgetLevelProps();
     m_StandInItemsOff = false;
     m_StandInTickets.clear();
     WorldScript::Clear();
@@ -1215,6 +1224,7 @@ void SdkWorld::UpdatePoses() {
     void* s_Target = nullptr;
 
     UpdateStandInItem();
+    HoldPeerProps();
     FlushNpcPins();
     UpdateScriptSync();
     FlushPeerScriptPins();
@@ -3927,6 +3937,7 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
     m_NextItemScan = m_Now + 0.1;
     HoldPinnedItems();
     CollectDoorChanges(p_Out);
+    WatchLevelProps();
     CollectBodyChanges(p_Out);
     RetryPeerBodyOutfits();
     UpdateCopies();
@@ -3939,6 +3950,12 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
         m_BackItemSent = m_BackItem;
         m_BackItemSentAt = m_Now;
         Tell("Coop_BackItem", m_BackItem.empty() ? std::string("-") : m_BackItem);
+    }
+
+    if (m_LeftItem != m_LeftItemSent || m_Now - m_LeftItemSentAt > 10.0) {
+        m_LeftItemSent = m_LeftItem;
+        m_LeftItemSentAt = m_Now;
+        Tell("Coop_LeftItem", m_LeftItem.empty() ? std::string("-") : m_LeftItem);
     }
 
     // Items wait for their keys (found with the doors, a few seconds in): before that both games
@@ -5222,6 +5239,10 @@ void SdkWorld::ResendAllBodies(std::vector<coop::ItemChange>& p_Out) {
     // a partner back from a crash or a dropped link had them all as the mission starts with them.
     // (The client's word goes first and the host's a moment later, as for bodies.)
     for (const auto& [s_Key, s_Door] : m_Doors)
+        if (s_Door.unlocked)
+            Tell("Coop_DoorUnlock", std::to_string(s_Key));
+
+    for (const auto& [s_Key, s_Door] : m_Doors)
         if (s_Door.changed)
             p_Out.push_back({ s_Key, static_cast<uint8_t>(coop::ItemFlag_Door | (s_Door.open ? coop::ItemFlag_DoorOpen : 0)), {} });
 
@@ -5751,6 +5772,28 @@ std::string SdkWorld::ItemRepository(const ZHM5Item* p_Item) const {
     return s_Text == "00000000-0000-0000-0000-000000000000" ? std::string() : s_Text;
 }
 
+namespace {
+// What our 47 has in each hand, from the game's own record (its "what is in the right/left hand",
+// 3.290.1 +0x2f3720 and +0x2f3740, reads these very places): the handler at +0x60, one place per hand.
+// The drawn items were guessed from before: one that was put away and stayed drawn went on showing
+// in the partner's game as held, and a briefcase was always put in the right hand.
+bool HandsOf47(const void*& p_Right, const void*& p_Left) {
+    static const bool s_Known = CrashGuards::FindAll("48 8B 81 68 FD FF FF 48 8B 48 20 48 8B 01 48 89 02 48 8B C2 C3").size() == 1 &&
+        CrashGuards::FindAll("48 8B 81 68 FD FF FF 48 8B 48 28 48 8B 01 48 89 02 48 8B C2 C3").size() == 1;
+    const auto s_Player = s_Known ? SDK()->GetLocalPlayer() : TEntityRef<ZHitman5>();
+
+    if (!s_Player || !s_Player.m_pInterfaceRef)
+        return false;
+
+    const uint8_t* s_Handler = nullptr;
+    const void* const* s_Place[2] {};
+
+    return CopyGuarded(reinterpret_cast<const uint8_t*>(s_Player.m_pInterfaceRef) + 0x60, &s_Handler, sizeof(s_Handler)) && s_Handler &&
+        CopyGuarded(s_Handler + 0x20, s_Place, sizeof(s_Place)) && s_Place[0] && s_Place[1] &&
+        CopyGuarded(s_Place[0], &p_Right, sizeof(p_Right)) && CopyGuarded(s_Place[1], &p_Left, sizeof(p_Left));
+}
+}
+
 std::string SdkWorld::LocalHeldItem() const {
     // A few times a second: it walks the level's items.
     if (m_Now < m_HeldCheckAt)
@@ -5758,6 +5801,7 @@ std::string SdkWorld::LocalHeldItem() const {
 
     m_HeldCheckAt = m_Now + 0.25;
     m_HeldItem.clear();
+    m_LeftItem.clear();
     m_BackItem.clear();
     coop::Transform s_Local;
 
@@ -5769,11 +5813,32 @@ std::string SdkWorld::LocalHeldItem() const {
     if (s_Owner.refs.empty())
         return m_HeldItem;
 
+    const void* s_Right = nullptr;
+    const void* s_Left = nullptr;
+    const bool s_Read = HandsOf47(s_Right, s_Left);
+
+    // Taken at its word once it has named an item of ours in this mission: until then the drawn items
+    // are gone by, as before (a record that never matches would show a partner with empty hands).
+    if (s_Read && !m_HandsProven)
+        ForEachItem([&](uint64_t, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
+            if (p_Ref.m_pObj && p_Item && (p_Ref.m_pObj == s_Right || p_Ref.m_pObj == s_Left))
+                m_HandsProven = true;
+        }, true);
+
+    const bool s_Sure = s_Read && m_HandsProven;
+    std::string s_Put;       // drawn, but in neither hand nor on the back (for the log)
+    std::string s_LooseCase; // a briefcase of ours that is in neither hand by the record
+    bool s_LooseLeft = false;
+
     // Every drawn item of ours (placed or not, whatever its id): one on the back, one in hand.
     float s_BestHand = 1e9f;
 
     ForEachItem([&](uint64_t, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
-        if (!s_Owner.Has(p_Item->m_pOwner) || !p_Item->m_pItemConfigDescriptor)
+        // What the record says is in a hand is in it, whoever it is said to belong to (an umbrella the
+        // level lends our 47 has no owner: 0.15.0 sync fix 21).
+        const bool s_InHand = s_Sure && p_Ref.m_pObj && (p_Ref.m_pObj == s_Right || p_Ref.m_pObj == s_Left);
+
+        if ((!s_InHand && !s_Owner.Has(p_Item->m_pOwner)) || !p_Item->m_pItemConfigDescriptor)
             return;
 
         // A briefcase is never in a pocket: ours, it is in our 47's hand, whatever its geometry
@@ -5784,6 +5849,14 @@ std::string SdkWorld::LocalHeldItem() const {
 
         if (!s_Case && !ItemDrawn(p_Item))
             return;
+
+        // By the game's own record: this hand, that hand, or not in hand at all.
+        if (s_InHand) {
+            if (const std::string s_In = ItemRepository(p_Item); !s_In.empty())
+                (p_Ref.m_pObj == s_Right ? m_HeldItem : m_LeftItem) = WithKind(s_In, p_Item);
+
+            return;
+        }
 
         const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
 
@@ -5796,8 +5869,25 @@ std::string SdkWorld::LocalHeldItem() const {
         if (s_Repo.empty())
             return;
 
+        if (s_Case && s_Sure) {
+            s_LooseCase = WithKind(s_Repo, p_Item);
+            s_LooseLeft = s_At.x < 0.f;
+            return;
+        }
+
+        if (s_Sure && !OnBack(s_At)) {
+            s_Put += s_Put.empty() ? s_Repo : ", " + s_Repo;
+            return;
+        }
+
+        // (Without the record: the hand on whose side it hangs.)
         if (s_Case) {
-            s_BestHand = -1e9f; // nothing else is in hand with it
+            if (s_At.x < 0.f) {
+                m_LeftItem = WithKind(s_Repo, p_Item);
+                return;
+            }
+
+            s_BestHand = -1e9f; // nothing else is in the right hand with it
             m_HeldItem = WithKind(s_Repo, p_Item);
             return;
         }
@@ -5817,6 +5907,24 @@ std::string SdkWorld::LocalHeldItem() const {
             m_HeldItem = WithKind(s_Repo, p_Item);
         }
     }, true);
+
+    // Ours and in neither hand by the record: still never in a pocket, so in the free one, on its side.
+    if (!s_LooseCase.empty()) {
+        std::string& s_Side = s_LooseLeft ? m_LeftItem : m_HeldItem;
+        std::string& s_Other = s_LooseLeft ? m_HeldItem : m_LeftItem;
+
+        if (s_Side.empty())
+            s_Side = s_LooseCase;
+        else if (s_Other.empty())
+            s_Other = s_LooseCase;
+
+        s_Put += (s_Put.empty() ? "" : ", ") + s_LooseCase + (s_LooseLeft ? " (a case, on the left)" : " (a case, on the right)");
+    }
+
+    if (const std::string s_Now = std::string(s_Sure ? "" : "(guessed) ") + "right [" + m_HeldItem + "] left [" + m_LeftItem + "] back [" + m_BackItem + "]"; s_Now != m_HandsLogged) {
+        m_HandsLogged = s_Now;
+        CoopLog::Fmt(coop::LogLevel::Debug, "hands", "our 47: %s%s%s", s_Now.c_str(), s_Put.empty() ? "" : ", drawn but not held: ", s_Put.c_str());
+    }
 
     // Drawn on the back and nothing else: on the back it is.
     return m_HeldItem;
@@ -5996,6 +6104,7 @@ void SdkWorld::UpdateStandInItem() {
         return;
 
     UpdateStandInSlot(m_HandSlot, "hand");
+    UpdateStandInSlot(m_LeftSlot, "left hand");
     UpdateStandInSlot(m_BackSlot, "back");
 }
 
@@ -6004,7 +6113,7 @@ void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
     // the back (a frame mid-draw): only in hand.
     std::string s_Want = m_PartnerHidden ? std::string() : p_Slot.wanted;
 
-    if (&p_Slot == &m_BackSlot && s_Want == m_HandSlot.wanted)
+    if ((&p_Slot == &m_BackSlot && (s_Want == m_HandSlot.wanted || s_Want == m_LeftSlot.wanted)) || (&p_Slot == &m_LeftSlot && s_Want == m_HandSlot.wanted))
         s_Want.clear();
 
     // What to do (see coop::PlanHeldSlot: hide on a holster, show on a draw, give up on what never
@@ -6103,7 +6212,7 @@ void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
 }
 
 void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
-    StandInSlot* s_Slot = p_Ticket == m_HandSlot.ticket ? &m_HandSlot : p_Ticket == m_BackSlot.ticket ? &m_BackSlot : nullptr;
+    StandInSlot* s_Slot = p_Ticket == m_HandSlot.ticket ? &m_HandSlot : p_Ticket == m_BackSlot.ticket ? &m_BackSlot : p_Ticket == m_LeftSlot.ticket ? &m_LeftSlot : nullptr;
 
     if (!m_PartnerActor || !m_PartnerActor->m_pInventoryHandler || !p_Ticket || !s_Slot) {
         // Given up on (or the stand-in gone): not left lying at the world's origin, and its entry
@@ -6148,7 +6257,7 @@ void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_I
 
     s_Slot->arrived = true;
     BlackBox::Note("standin", "attaching %s (%s, attach %d, weapon %d)", s_Slot->shown.c_str(),
-        s_Slot == &m_BackSlot ? "back" : "hand", s_Slot->attach, s_Slot->weapon ? 1 : 0);
+        s_Slot == &m_BackSlot ? "back" : s_Slot == &m_LeftSlot ? "left hand" : "hand", s_Slot->attach, s_Slot->weapon ? 1 : 0);
     m_StandInChangedAt = m_Now;
 
     PruneStandInPending();
@@ -6174,7 +6283,7 @@ void SdkWorld::PruneStandInPending() {
     for (Entry* s_In = s_List.m_pBegin; s_In != s_List.m_pEnd; ++s_In) {
         const uint32_t s_Ticket = s_In->m_nTicket;
         const bool s_Ours = m_StandInTickets.count(s_Ticket) != 0;
-        const bool s_Waited = s_Ticket != 0 && (s_Ticket == m_HandSlot.ticket || s_Ticket == m_BackSlot.ticket);
+        const bool s_Waited = s_Ticket != 0 && (s_Ticket == m_HandSlot.ticket || s_Ticket == m_BackSlot.ticket || s_Ticket == m_LeftSlot.ticket);
 
         if (s_Ours && !s_Waited) {
             m_StandInTickets.erase(s_Ticket);
@@ -6201,7 +6310,7 @@ void SdkWorld::FinalizeStandInPending() {
     auto& s_List = m_PartnerActor->m_pInventoryHandler->m_aPendingItems;
 
     // Only for an item of ours that came: what else is pending is the game's to attach.
-    if (s_List.size() == 0 || (!m_HandSlot.arrived && !m_BackSlot.arrived))
+    if (s_List.size() == 0 || (!m_HandSlot.arrived && !m_BackSlot.arrived && !m_LeftSlot.arrived))
         return;
 
     // One of ours still on its way (both slots asked at once): attached together when it comes,
@@ -6217,7 +6326,7 @@ void SdkWorld::FinalizeStandInPending() {
         s_Attached = FinalizePendingRaw(m_PartnerActor->m_pInventoryHandler);
     }
 
-    for (StandInSlot* s_Slot : { &m_HandSlot, &m_BackSlot }) {
+    for (StandInSlot* s_Slot : { &m_HandSlot, &m_LeftSlot, &m_BackSlot }) {
         if (!s_Slot->arrived)
             continue;
 
@@ -6242,7 +6351,7 @@ void SdkWorld::FinalizeStandInPending() {
                 s_Item->m_rItemPickupEnabled.m_entityRef.SetProperty("m_bValue", false);
 
         if (m_Trace)
-            m_Trace("held item: " + s_Slot->shown + (s_Slot == &m_BackSlot ? " on the stand-in's back" : " in the stand-in's hand"));
+            m_Trace("held item: " + s_Slot->shown + (s_Slot == &m_BackSlot ? " on the stand-in's back" : s_Slot == &m_LeftSlot ? " in the stand-in's left hand" : " in the stand-in's hand"));
     }
 
     if (!s_Attached) {
@@ -6349,9 +6458,11 @@ const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, const char* p_Name) {
     return nullptr;
 }
 
-// A door's m_rDoorOpen (a TEntityRef<ZValueBool>), read through to its m_bValue.
-bool ReadDoorOpen(const ZEntityRef& p_Door, bool& p_Open) {
-    const auto* s_RefAddress = PropertyAddress(p_Door, "m_rDoorOpen");
+}
+
+// One of a door's values (a TEntityRef<ZValueBool> property), read through to its m_bValue.
+bool SdkWorld::ReadDoorValue(const ZEntityRef& p_Door, const char* p_Name, bool& p_Value) {
+    const auto* s_RefAddress = PropertyAddress(p_Door, p_Name);
 
     if (!s_RefAddress)
         return false;
@@ -6366,9 +6477,22 @@ bool ReadDoorOpen(const ZEntityRef& p_Door, bool& p_Open) {
     if (!s_Bool)
         return false;
 
-    p_Open = *s_Bool != 0;
+    p_Value = *s_Bool != 0;
     return true;
 }
+
+bool SdkWorld::ReadDoor(const Door& p_Door, bool& p_Open) {
+    if (p_Door.base) {
+        const uint8_t* s_State = nullptr;
+        uint8_t s_Flags = 0;
+
+        if (CopyGuarded(p_Door.base + 0x238, &s_State, sizeof(s_State)) && s_State && CopyGuarded(s_State + 8, &s_Flags, sizeof(s_Flags))) {
+            p_Open = (s_Flags & 4) != 0;
+            return true;
+        }
+    }
+
+    return ReadDoorValue(p_Door.ref, "m_rDoorOpen", p_Open);
 }
 
 void SdkWorld::FindDoors() {
@@ -6516,6 +6640,20 @@ void SdkWorld::FindDoors() {
                 CoopLog::Fmt(coop::LogLevel::Info, "dice", "%s: not the code it was read from in this game build, left alone", c_DiceNames[k]);
     }
 
+    // A door's open flag lies in the door itself (+0x238 -> +8, bit 2; the game's own open and close
+    // look there): read there while the game's code is the one it was read from and the door's known
+    // properties lie beside it. m_rDoorOpen, the value a level may hang on it, isn't on every door.
+    static const bool s_DoorCode = CrashGuards::FindAll("48 83 EC 38 48 8B 81 38 02 00 00 F6 40 08 04 75 ?? 0F 57 C0 C7 81 44 03 00 00 02 00 00 00").size() == 1;
+    const auto s_DoorAt = [&](const ZEntityRef& p_Ref, const STypeID* p_Type, bool p_Wide) {
+        Door s_Door(p_Ref, p_Wide);
+        const auto* s_Base = static_cast<const uint8_t*>(p_Ref.QueryInterface(p_Type));
+
+        if (s_DoorCode && s_Base && PropertyAddress(p_Ref, "m_rDoorOpen") == s_Base + 0x1B0 && PropertyAddress(p_Ref, "m_rDoorLocked") == s_Base + 0x180)
+            s_Door.base = s_Base;
+
+        return s_Door;
+    };
+
     // What of all these an entity is, by its class: the 2 million entities of a level are of a few
     // hundred classes, and things of one class share their list of interfaces.
     enum : uint8_t { Is_Single = 1, Is_Double = 2, Is_Hackable = 4, Is_Dice = 8 }; // (dice kind in the bits above)
@@ -6558,13 +6696,89 @@ void SdkWorld::FindDoors() {
     LARGE_INTEGER s_Start, s_End, s_Freq;
     QueryPerformanceCounter(&s_Start);
 
+    // The loose things that belong to the spots where 47 blends in: those of the template the spot is
+    // made from, and of the ones around it while they are small (a whole district isn't a spot).
+    std::unordered_set<const void*> s_SpotGeoms;
+    ForgetLevelProps();
+
+    if (const STypeID* s_GeomType = (*Globals::TypeRegistry)->GetTypeID(ZString("ZGeomEntity"))) {
+        std::unordered_set<const void*> s_Lit; // outlines the game lights up around a prompt
+        std::unordered_set<const void*> s_RootsSeen;
+
+        if (Globals::HM5ActionManager)
+            for (ZHM5Action* s_Action : Globals::HM5ActionManager->m_Actions)
+                if (s_Action && s_Action->m_aUIHighlightGeom.size() < 16)
+                    for (const auto& s_Geom : s_Action->m_aUIHighlightGeom)
+                        s_Lit.insert(s_Geom.m_entityRef.m_pObj);
+
+        const std::function<bool(const ZEntityRef&, ZEntityBlueprintFactoryBase*, int, size_t&, std::vector<const void*>&)> s_Gather =
+            [&](const ZEntityRef& p_Root, ZEntityBlueprintFactoryBase* p_Blueprint, int p_Depth, size_t& p_Count, std::vector<const void*>& p_Out) {
+                if (!p_Root.m_pObj || !p_Blueprint || p_Depth > 6)
+                    return true;
+
+                const int64_t s_Subs = p_Blueprint->GetSubEntitiesCount();
+
+                for (int i = 0; i < s_Subs; ++i) {
+                    if (++p_Count > 1500)
+                        return false;
+
+                    ZEntityRef s_Sub;
+                    s_Sub.m_pObj = p_Blueprint->GetSubEntity(p_Root.m_pObj, i);
+
+                    if (!s_Sub.m_pObj)
+                        continue;
+
+                    if (!s_Lit.contains(s_Sub.m_pObj) && !s_ItemObjects.contains(s_Sub.m_pObj) && s_Sub.GetEntity() && s_Sub.GetEntity()->GetType() &&
+                        s_Sub.QueryInterface(s_GeomType))
+                        p_Out.push_back(s_Sub.m_pObj);
+
+                    if (!s_Gather(s_Sub, p_Blueprint->GetSubEntityBlueprint(i), p_Depth + 1, p_Count, p_Out))
+                        return false;
+                }
+
+                return true;
+            };
+
+        for (const auto& [s_Object, s_Watched] : s_Actions) {
+            if (!(s_Watched.type & static_cast<int32_t>(EActionType::AT_ENTERSAFEZONE)))
+                continue;
+
+            if (s_Watched.hasPos)
+                m_BlendSpots.push_back({ s_Watched.pos[0], s_Watched.pos[1], s_Watched.pos[2] });
+
+            ZEntityRef s_Root;
+            s_Root.m_pObj = static_cast<ZEntityType**>(const_cast<void*>(s_Object));
+
+            for (int s_Up = 0; s_Up < 4 && s_SpotGeoms.size() < 4096; ++s_Up) {
+                s_Root = s_Root.GetClosestParentWithBlueprintFactory();
+
+                if (!s_Root || !s_RootsSeen.insert(s_Root.m_pObj).second)
+                    break;
+
+                size_t s_Count = 0;
+                std::vector<const void*> s_Found;
+
+                if (!s_Gather(s_Root, s_Root.GetBlueprintFactory(), 0, s_Count, s_Found) || s_Found.size() > 200)
+                    break;
+
+                s_SpotGeoms.insert(s_Found.begin(), s_Found.end());
+            }
+        }
+    }
+
     ForEachSceneEntity([&](uint64_t p_Key, const ZEntityRef& p_Ref) {
         const uint8_t s_Bits = s_BitsOf(p_Ref);
 
+        if (!s_SpotGeoms.empty() && s_SpotGeoms.contains(p_Ref.m_pObj)) {
+            LevelProp s_Prop;
+            s_Prop.ref = p_Ref;
+            m_LevelProps.emplace(Mix(p_Key, 0xAC72) | 1, std::move(s_Prop));
+        }
+
         if (s_Bits & Is_Single)
-            m_Doors[p_Key] = { p_Ref, false, false, false };
+            m_Doors[p_Key] = s_DoorAt(p_Ref, s_Single, false);
         else if (s_Bits & Is_Double)
-            m_Doors[p_Key] = { p_Ref, false, false, true };
+            m_Doors[p_Key] = s_DoorAt(p_Ref, s_Double, true);
 
         if (!s_SameId.empty() && s_SameId.contains(p_Ref.m_pObj))
             m_ActorKeys.emplace(p_Ref.m_pObj, Mix(p_Key, 0xAC70) | 1); // never 0
@@ -6643,8 +6857,21 @@ void SdkWorld::FindDoors() {
         }
     });
 
-    for (auto& [s_Key, s_Door] : m_Doors)
-        s_Door.known = ReadDoorOpen(s_Door.ref, s_Door.open);
+    CoopLog::Fmt(coop::LogLevel::Info, "props", "%zu places to blend in, %zu loose things belong to them (an umbrella, a glass)", m_BlendSpots.size(),
+        m_LevelProps.size());
+
+    size_t s_Readable = 0, s_Inside = 0, s_Locks = 0;
+
+    for (auto& [s_Key, s_Door] : m_Doors) {
+        s_Door.known = ReadDoor(s_Door, s_Door.open);
+        s_Door.lockKnown = ReadDoorValue(s_Door.ref, "m_rDoorLocked", s_Door.locked);
+        s_Readable += s_Door.known ? 1 : 0;
+        s_Inside += s_Door.base ? 1 : 0;
+        s_Locks += s_Door.lockKnown && s_Door.locked ? 1 : 0;
+    }
+
+    CoopLog::Fmt(s_Readable || m_Doors.empty() ? coop::LogLevel::Info : coop::LogLevel::Warn, "doors",
+        "%zu of %zu doors can be read (%zu by their own flag), %zu of them locked", s_Readable, m_Doors.size(), s_Inside, s_Locks);
 
     // Two under one key after all (not seen): neither, rather than the wrong one.
     if (!m_ActorKeys.empty()) {
@@ -6770,9 +6997,16 @@ void SdkWorld::CollectDoorChanges(std::vector<coop::ItemChange>& p_Out) {
         if (s_Far && (s_Key + m_DoorRound) % 5 != 0)
             continue;
 
+        // Its lock gave up here (shot, picked, a card): the partner's stayed locked (0.15.0 sync fix 20).
+        if (bool s_Locked = false; ReadDoorValue(s_Door.ref, "m_rDoorLocked", s_Locked) && coop::LockNews(s_Door, s_Locked, s_Distance, m_Now)) {
+            Tell("Coop_DoorUnlock", std::to_string(s_Key));
+            CoopLog::Fmt(coop::LogLevel::Info, "doors", "%s unlocked here, %.1f m from our 47: told to the partner", s_Door.wide ? "a double door" : "a door",
+                s_Distance);
+        }
+
         bool s_Open = false;
 
-        if (!ReadDoorOpen(s_Door.ref, s_Open))
+        if (!ReadDoor(s_Door, s_Open))
             continue;
 
         // Our 47's: only doors it is right at. A double door or gate from further off its middle: our 47 opens one
@@ -6805,16 +7039,26 @@ void SdkWorld::CollectDoorChanges(std::vector<coop::ItemChange>& p_Out) {
         }
 
         const bool s_Puppet = s_By && m_SessionPuppets.count(s_By) != 0;
+        bool s_Burst = false;
+        ReadDoorValue(s_Door.ref, "m_rDoorBurst", s_Burst);
+        const bool s_Shot = !s_By47 && !s_By && coop::ShotOpen(s_Door, s_Open, s_Burst, s_Distance, m_Now);
         const uint8_t s_OpenFlag = s_Open ? coop::ItemFlag_DoorOpen : 0;
 
-        switch (coop::WhoseDoor(s_Door, s_Open, s_By47, s_By && !s_Puppet, s_Puppet)) {
+        switch (coop::WhoseDoor(s_Door, s_Open, s_By47 || s_Shot, s_By && !s_Puppet, s_Puppet)) {
             case coop::DoorTold::Ours: {
+                // (Read on a line of its own: a call's arguments are worked out in any order.)
+                bool s_Locked = false;
+                const bool s_HasLock = ReadDoorValue(s_Door.ref, "m_rDoorLocked", s_Locked);
+
+                if (coop::UnlockedByOpening(s_Door, s_Open, s_HasLock, s_Locked))
+                    Tell("Coop_DoorUnlock", std::to_string(s_Key));
+
                 const float s_Side = s_M.YAxis.x * (s_Local.pos.x - s_Pos.x) + s_M.YAxis.y * (s_Local.pos.y - s_Pos.y);
                 p_Out.push_back({ s_Key, static_cast<uint8_t>(coop::ItemFlag_Door | s_OpenFlag | (s_Side > 0.f ? coop::ItemFlag_DoorFromFront : 0)), {} });
 
                 if (m_Trace)
                     m_Trace(std::string("door: ") + (s_Door.wide ? "a double door " : "a door ") + (s_Open ? "opened" : "closed") +
-                        " by our 47, told to the partner");
+                        (s_Shot ? " by a shot of our 47" : " by our 47") + (s_Burst ? " (burst)" : "") + ", told to the partner");
 
                 break;
             }
@@ -6850,7 +7094,7 @@ void SdkWorld::ApplyPeerDoor(const coop::ItemChange& p_Change) {
     const bool s_Open = (p_Change.flags & coop::ItemFlag_DoorOpen) != 0;
     bool s_Now = false;
 
-    const bool s_Readable = ReadDoorOpen(s_Door.ref, s_Now);
+    const bool s_Readable = ReadDoor(s_Door, s_Now);
 
     // Taken as known, so it isn't sent back.
     if (!coop::PeerDoor(s_Door, s_Open, s_Readable, s_Now, m_Now))
@@ -6864,6 +7108,234 @@ void SdkWorld::ApplyPeerDoor(const coop::ItemChange& p_Change) {
 
     if (m_Trace)
         m_Trace(std::string("door: ") + (s_Open ? "opened" : "closed") + " by the partner");
+}
+
+void SdkWorld::ApplyPeerUnlock(uint64_t p_Key) {
+    if (!m_DoorsFound)
+        FindDoors();
+
+    const auto s_It = m_Doors.find(p_Key);
+
+    if (s_It == m_Doors.end())
+        return;
+
+    // The door's own command writes to its lock without looking whether it has one: a door without
+    // is never sent it (the game would go down).
+    auto& s_Door = s_It->second;
+    bool s_Locked = false;
+    const auto* s_LockAddress = PropertyAddress(s_Door.ref, "m_rDoorLocked");
+    const void* s_Lock = nullptr; // (the pointer the command goes through: the reference's second half)
+    const bool s_Has = s_LockAddress && CopyGuarded(s_LockAddress + 8, &s_Lock, sizeof(s_Lock)) && s_Lock &&
+        ReadDoorValue(s_Door.ref, "m_rDoorLocked", s_Locked);
+
+    if (!coop::PeerUnlock(s_Door, s_Has, s_Locked))
+        return;
+
+    s_Door.ref.SignalInputPin(ZString("UnlockDoor"));
+    CoopLog::Fmt(coop::LogLevel::Info, "doors", "%s unlocked by the partner: here too", s_Door.wide ? "a double door" : "a door");
+}
+
+namespace {
+// What a thing hangs under. (A reference of two pointers: read as anything smaller, it would write past
+// the end of it.)
+ZEntityRef HangsUnder(const ZEntityRef& p_Ref) {
+    return FindPropertyData(p_Ref, "m_eidParent") ? p_Ref.GetProperty<TEntityRef<ZSpatialEntity>>("m_eidParent").Get().m_entityRef : ZEntityRef();
+}
+
+// Shown as the player sees it: itself, and what it hangs under (four up is as deep as spots go).
+bool PropShown(const ZEntityRef& p_Ref) {
+    ZEntityRef s_At = p_Ref;
+
+    for (int i = 0; i < 4 && s_At && s_At.GetEntity(); ++i) {
+        if (FindPropertyData(s_At, "m_bVisible") && !s_At.GetProperty<bool>("m_bVisible").Get())
+            return false;
+
+        s_At = HangsUnder(s_At);
+    }
+
+    return true;
+}
+}
+
+void SdkWorld::WatchLevelProps() {
+    coop::Transform s_Local;
+
+    if (m_LevelProps.empty() || !GetLocalAvatar(s_Local))
+        return;
+
+    // Only at a spot, or while something of one is still in hand.
+    bool s_Near = false;
+
+    for (const auto& s_Spot : m_BlendSpots)
+        s_Near = s_Near || coop::Distance(s_Spot, s_Local.pos) < 5.f;
+
+    for (auto& [s_Key, s_Prop] : m_LevelProps) {
+        if ((!s_Near && !s_Prop.held) || m_PeerProps.contains(s_Key))
+            continue;
+
+        const auto* s_Spatial = s_Prop.ref.QueryInterface<ZSpatialEntity>();
+
+        if (!s_Spatial)
+            continue;
+
+        const coop::Transform s_At = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+
+        // (Further off, whether it is shown isn't looked up: brought from there into a hand it has moved,
+        // which is enough to tell.)
+        const bool s_Shown = !(s_Prop.held || coop::Distance(s_At.pos, s_Local.pos) < 6.f) || PropShown(s_Prop.ref);
+        const coop::PropNews s_News = coop::WatchHandProp(s_Prop, s_Shown, s_At, s_Local.pos, m_Now);
+
+        if (s_News == coop::PropNews::None)
+            continue;
+
+        Tell("Coop_HandProp", coop::JoinHandProp(s_Key, s_News == coop::PropNews::Gone ? nullptr : &s_At));
+
+        if (s_News != coop::PropNews::Moved) {
+            const coop::Vec3 s_In = InFrameOf(s_Local, s_At.pos);
+            CoopLog::Fmt(coop::LogLevel::Info, "props", "%016llx %s our 47's hands (x%.2f y%.2f z%.2f): told to the partner", static_cast<unsigned long long>(s_Key),
+                s_News == coop::PropNews::Gone ? "has left" : "is in", s_In.x, s_In.y, s_In.z);
+        }
+    }
+
+    // For the log: what the spot our 47 stands at has to offer (one that shows nothing in the partner's
+    // game can be told from here).
+    if (!s_Near || m_Now - m_BlendNoteAt < 20.0)
+        return;
+
+    for (const auto& s_Spot : m_BlendSpots) {
+        if (coop::Distance(s_Spot, s_Local.pos) > 0.8f)
+            continue;
+
+        m_BlendNoteAt = m_Now;
+        std::string s_Out;
+        int s_Count = 0;
+
+        for (const auto& [s_Key, s_Prop] : m_LevelProps) {
+            if (coop::Distance(s_Prop.restPos, s_Local.pos) > 3.f || ++s_Count > 12)
+                continue;
+
+            char s_Line[96];
+            const coop::Vec3 s_In = InFrameOf(s_Local, s_Prop.restPos);
+            std::snprintf(s_Line, sizeof(s_Line), " | %016llx %s x%.2f y%.2f z%.2f", static_cast<unsigned long long>(s_Key), s_Prop.restShown ? "shown" : "hidden",
+                s_In.x, s_In.y, s_In.z);
+            s_Out += s_Line;
+        }
+
+        CoopLog::Fmt(coop::LogLevel::Debug, "props", "our 47 is at a place to blend in, %d loose things of it near%s", s_Count, s_Out.c_str());
+        break;
+    }
+}
+
+void SdkWorld::ApplyPeerProp(const std::string& p_Text) {
+    uint64_t s_Key = 0;
+    bool s_Held = false;
+    coop::Transform s_At;
+
+    if (!m_InScene || !coop::SplitHandProp(p_Text, s_Key, s_Held, s_At))
+        return;
+
+    if (!m_DoorsFound)
+        FindDoors();
+
+    const auto s_Mine = m_PeerProps.find(s_Key);
+
+    if (!s_Held) {
+        if (s_Mine != m_PeerProps.end()) {
+            PutBackPeerProp(s_Mine->second);
+            m_PeerProps.erase(s_Mine);
+        }
+
+        return;
+    }
+
+    if (s_Mine != m_PeerProps.end()) {
+        s_Mine->second.at = s_At;
+        s_Mine->second.heardAt = m_Now;
+        return;
+    }
+
+    // One of ours at a spot, and not in our own 47's hands at this moment.
+    const auto s_It = m_LevelProps.find(s_Key);
+
+    if (s_It == m_LevelProps.end() || s_It->second.held || m_PeerProps.size() >= 8)
+        return;
+
+    const auto* s_Spatial = s_It->second.ref.QueryInterface<ZSpatialEntity>();
+
+    if (!s_Spatial || !FindPropertyData(s_It->second.ref, "m_bVisible"))
+        return;
+
+    PeerProp s_New;
+    s_New.ref = s_It->second.ref;
+    s_New.at = s_At;
+    s_New.heardAt = m_Now;
+    s_New.restAt = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+    s_New.restShown = s_New.ref.GetProperty<bool>("m_bVisible").Get();
+    ZEntityRef s_Up = s_New.ref;
+
+    for (int i = 0; i < 3; ++i) {
+        s_Up = HangsUnder(s_Up);
+
+        if (!s_Up || !s_Up.GetEntity())
+            break;
+
+        if (FindPropertyData(s_Up, "m_bVisible") && !s_Up.GetProperty<bool>("m_bVisible").Get())
+            s_New.parents.push_back(s_Up);
+    }
+
+    CoopLog::Fmt(coop::LogLevel::Info, "props", "%016llx is in the partner's hands: shown there (it was %s here)", static_cast<unsigned long long>(s_Key),
+        s_New.restShown ? "shown" : "hidden");
+    m_PeerProps.emplace(s_Key, std::move(s_New));
+    HoldPeerProps();
+}
+
+// Each frame, and once more late in it: a thing made to follow the hand of whoever plays here is moved
+// there by the game.
+void SdkWorld::HoldPeerProps() {
+    for (auto s_It = m_PeerProps.begin(); s_It != m_PeerProps.end();) {
+        auto& s_Prop = s_It->second;
+
+        if (m_PartnerHidden || m_Now - s_Prop.heardAt > coop::HandPropTuning::forgotten) {
+            PutBackPeerProp(s_Prop);
+            s_It = m_PeerProps.erase(s_It);
+            continue;
+        }
+
+        if (auto* s_Spatial = s_Prop.ref.QueryInterface<ZSpatialEntity>()) {
+            for (auto& s_Parent : s_Prop.parents)
+                if (!s_Parent.GetProperty<bool>("m_bVisible").Get())
+                    s_Parent.SetProperty("m_bVisible", true);
+
+            if (!s_Prop.ref.GetProperty<bool>("m_bVisible").Get())
+                s_Prop.ref.SetProperty("m_bVisible", true);
+
+            const coop::Transform s_Is = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+
+            if (coop::Distance(s_Is.pos, s_Prop.at.pos) > 0.002f || std::fabs(coop::Dot(s_Is.rot, s_Prop.at.rot)) < 0.9999f)
+                s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Prop.at));
+        }
+
+        ++s_It;
+    }
+}
+
+void SdkWorld::PutBackPeerProp(PeerProp& p_Prop) {
+    if (auto* s_Spatial = p_Prop.ref.QueryInterface<ZSpatialEntity>())
+        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Prop.restAt));
+
+    if (!p_Prop.restShown)
+        p_Prop.ref.SetProperty("m_bVisible", false);
+
+    for (auto& s_Parent : p_Prop.parents)
+        s_Parent.SetProperty("m_bVisible", false);
+}
+
+// The scene is going, or was gone through again: nothing in it is touched any more.
+void SdkWorld::ForgetLevelProps() {
+    m_LevelProps.clear();
+    m_BlendSpots.clear();
+    m_PeerProps.clear();
+    m_BlendNoteAt = -100.0;
 }
 
 std::string SdkWorld::DoorToggleTest() {
@@ -6893,7 +7365,7 @@ std::string SdkWorld::DoorToggleTest() {
         return "door: none within 40 m of " + std::to_string(m_Doors.size());
 
     bool s_Open = false;
-    const bool s_Read = ReadDoorOpen(m_Doors[s_Best].ref, s_Open);
+    const bool s_Read = ReadDoor(m_Doors[s_Best], s_Open);
     ApplyPeerDoor({ s_Best, static_cast<uint8_t>(coop::ItemFlag_Door | (s_Open ? 0 : coop::ItemFlag_DoorOpen)), {} });
     return "door: " + std::to_string(s_BestDistance) + " m away, was " + (s_Read ? (s_Open ? "open" : "closed") : "unreadable") + ", toggled";
 }
@@ -6949,7 +7421,7 @@ std::string SdkWorld::DoorState() {
 
             if (coop::Distance({ s_M.Trans.x, s_M.Trans.y, s_M.Trans.z }, s_Local.pos) < 40.f) {
                 bool s_Open = false;
-                s_Out += ReadDoorOpen(s_Door.ref, s_Open) ? (s_Open ? " open" : " closed") : " ?";
+                s_Out += ReadDoor(s_Door, s_Open) ? (s_Open ? " open" : " closed") : " ?";
             }
         }
     }
@@ -7135,6 +7607,12 @@ void SdkWorld::OnPeerMissionEvent(const std::string& p_Name, const std::string& 
         SetPartnerBackItem(p_Json == "-" ? std::string() : p_Json.substr(0, 64));
     else if (p_Name == "Coop_ItemSpawn")
         ApplyPeerItemSpawn(p_Json);
+    else if (p_Name == "Coop_DoorUnlock")
+        ApplyPeerUnlock(std::strtoull(p_Json.c_str(), nullptr, 10));
+    else if (p_Name == "Coop_HandProp")
+        ApplyPeerProp(p_Json);
+    else if (p_Name == "Coop_LeftItem")
+        SetPartnerLeftItem(p_Json == "-" ? std::string() : p_Json.substr(0, 64));
     else if (p_Name == "Coop_Pin")
         ApplyPeerScriptPin(p_Json);
     else if (p_Name == "Coop_Ping") {
@@ -7155,9 +7633,9 @@ void SdkWorld::Tell(const char* p_Name, std::string p_Text) {
     if (m_OutgoingEvents.size() >= 256)
         m_OutgoingEvents.erase(m_OutgoingEvents.begin());
 
-    // The partner's back item is told again every 10 s: only the newest is worth keeping.
-    if (std::strcmp(p_Name, "Coop_BackItem") == 0)
-        std::erase_if(m_OutgoingEvents, [](const auto& p_Event) { return p_Event.first == "Coop_BackItem"; });
+    // The partner's back and left hand items are told again every 10 s: only the newest is worth keeping.
+    if (std::strcmp(p_Name, "Coop_BackItem") == 0 || std::strcmp(p_Name, "Coop_LeftItem") == 0)
+        std::erase_if(m_OutgoingEvents, [&](const auto& p_Event) { return p_Event.first == p_Name; });
 
     m_OutgoingEvents.emplace_back(p_Name, std::move(p_Text));
 }

@@ -12,6 +12,7 @@
 #include "coop/DoorTracker.h"
 #include "coop/PinFilter.h"
 #include "coop/HeldItems.h"
+#include "coop/HandProps.h"
 #include "coop/Session.h"
 
 #include "Log.h"
@@ -298,6 +299,28 @@ public:
     std::string DoorTest();
     std::string RigScanTest();
     std::string DoorToggleTest();
+    void ApplyPeerUnlock(uint64_t p_Key);
+    // What the level puts in our 47's hands while it blends in (coop/HandProps.h, 0.15.0 sync fix 21).
+    struct LevelProp : coop::HandProp {
+        ZEntityRef ref;
+    };
+    struct PeerProp {
+        ZEntityRef ref;
+        coop::Transform at;
+        double heardAt = 0.0;
+        coop::Transform restAt;    // as it was here before
+        bool restShown = false;
+        std::vector<ZEntityRef> parents; // hidden ones it hangs under, shown with it
+    };
+    std::unordered_map<uint64_t, LevelProp> m_LevelProps; // by their place in the scene
+    std::vector<coop::Vec3> m_BlendSpots;
+    std::unordered_map<uint64_t, PeerProp> m_PeerProps;
+    double m_BlendNoteAt = -100.0;
+    void WatchLevelProps();
+    void ApplyPeerProp(const std::string& p_Text);
+    void HoldPeerProps();
+    void PutBackPeerProp(PeerProp& p_Prop);
+    void ForgetLevelProps();
     std::string DoorState();
     std::string GoToDoorTest();
 
@@ -318,7 +341,12 @@ public:
     std::unordered_map<uint64_t, Stray> m_Strays;
 
     struct Door : coop::DoorState {
+        // (Never filled from a braced list: since sync fix 15 that put the door into the first field of
+        // the base, and every door was kept without its reference. No door was shared from 15 to 19.)
+        Door() = default;
+        Door(const ZEntityRef& p_Ref, bool p_Wide) : ref(p_Ref), wide(p_Wide) {}
         ZEntityRef ref;
+        const uint8_t* base = nullptr; // the class's own start, where its state was found to lie (or null)
         bool wide = false;           // a double door or gate: opened from further off its middle
         double untoldLoggedAt = -100.0;
     };
@@ -469,6 +497,7 @@ public:
     std::vector<std::pair<double, std::string>> m_PendingBodyOutfits; // (until, text)
     void RetryPeerBodyOutfits();
     // What the partner's 47 carries on its back (a rifle, a shotgun), on the stand-in's back.
+    void SetPartnerLeftItem(const std::string& p_RepositoryId) { m_LeftSlot.wanted = p_RepositoryId; }
     void SetPartnerBackItem(const std::string& p_RepositoryId) { m_BackSlot.wanted = p_RepositoryId; }
     // An item the partner dropped that our game doesn't have (from their loadout, or one they
     // threw): a copy of it put where theirs lies. "id repositoryId x y z qx qy qz qw".
@@ -498,6 +527,11 @@ public:
         s_Slot.attach = 3;
         return s_Slot;
     }
+    static StandInSlot LeftSlot() {
+        StandInSlot s_Slot;
+        s_Slot.attach = 1;
+        return s_Slot;
+    }
     // Shows or hides what the stand-in holds (its pickup stays off).
     void ShowStandInItem(StandInSlot& p_Slot, bool p_Shown);
     // An item of this kind (EAnimSetType) this game has made already, to stand in for one it
@@ -511,6 +545,15 @@ public:
     void FinalizeStandInPending();
     StandInSlot m_HandSlot;
     StandInSlot m_BackSlot = BackSlot(); // eALBack
+    StandInSlot m_LeftSlot = LeftSlot(); // eALLeftHand: a briefcase, mostly (0.15.0 sync fix 20)
+    mutable std::string m_LeftItem;      // what our 47 has in its left hand
+    std::string m_LeftItemSent;
+    double m_LeftItemSentAt = -100.0;
+    mutable std::string m_HandsLogged;
+    mutable bool m_HandsProven = false; // the game's record of our 47's hands has named an item of ours
+    // One value of a door's own (a TEntityRef<ZValueBool> property). False: it has none.
+    static bool ReadDoorValue(const ZEntityRef& p_Door, const char* p_Name, bool& p_Value);
+    static bool ReadDoor(const Door& p_Door, bool& p_Open);
     // Where each puppet was last put (see SetNpcTransform), for the pose hook's world pins.
     struct NpcPin {
         void* animator = nullptr;
