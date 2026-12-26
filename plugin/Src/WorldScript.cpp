@@ -228,7 +228,7 @@ bool WorldScript::Take(std::vector<Fired>& p_Out) {
     g_PinFilter.Due(s_Now, s_Due);
 
     for (const auto& s_Fire : s_Due) {
-        g_Fired.push_back({ s_Fire.key, s_Fire.pin, s_Fire.kind, s_Fire.bits });
+        g_Fired.push_back({ s_Fire.key, s_Fire.pin, s_Fire.kind, s_Fire.bits, s_Fire.at });
         g_Told.fetch_add(1, std::memory_order_relaxed);
     }
 

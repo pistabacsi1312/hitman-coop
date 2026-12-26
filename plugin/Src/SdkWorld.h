@@ -4,10 +4,12 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "coop/BodyTracker.h"
+#include "coop/DoorTracker.h"
 #include "coop/PinFilter.h"
 #include "coop/HeldItems.h"
 #include "coop/Session.h"
@@ -300,13 +302,27 @@ public:
     std::string GoToDoorTest();
 
     // Doors (sent along with items, see coop::ItemFlag_Door), by their scene key.
-    struct Door {
+    bool m_ScriptDice = true; // [sync] same_dice
+
+    // Late in the frame, after the game's AI and movement: puppets it moved off are put back, so they
+    // are drawn, seen and bumped into where the partner's game has them (0.15.0 sync fix 18).
+    void PlaceStrayPuppets();
+    bool m_LatePlace = true; // [sync] late_place
+    // The stand-in's helpers made ready behind the loading screen (0.15.0 sync fix 18).
+    void PrepareStandIn();
+    struct Stray {
+        uint32_t frames = 0;      // put back so many frames in a row
+        float off = 0.f;          // how far it had gone, the last time
+        double since = 0.0, seenAt = 0.0, toldAt = -100.0;
+    };
+    std::unordered_map<uint64_t, Stray> m_Strays;
+
+    struct Door : coop::DoorState {
         ZEntityRef ref;
-        bool open = false;
-        bool known = false;
         bool wide = false;           // a double door or gate: opened from further off its middle
         double untoldLoggedAt = -100.0;
     };
+    uint64_t m_DoorRound = 0;
     std::unordered_map<uint64_t, Door> m_Doors;
     bool m_DoorsFound = false;
     double m_DoorsSearchAt = 0.0;
@@ -843,6 +859,10 @@ private:
     int m_PartnerGlowSet = -1;
     float m_GlowColour[3] { 0.71f, 0.40f, 1.0f };
     int m_GlowColoured = 0;          // render settings recoloured in this scene
+    size_t m_GlowBricks = 0;         // the scene's parts loaded when they were last looked for
+    int m_GlowTries = 0;
+    int m_GlowScans = 0;
+    std::unordered_map<uint64_t, void*> m_PosedAnimators; // whose animator each posed puppet's slot is for
     double m_GlowColouredAt = -100.0;
     coop::Vec3 m_VictimPickPrev {};  // our 47 at the last victim pick (its speed)
     double m_VictimPickAt = -100.0;
@@ -855,7 +875,18 @@ private:
     // Every actor's name and whether it is a target, kept for those not in the mission yet too (for
     // the logs: the sync check names the targets and the NPCs in one game only). Per scene.
     mutable std::unordered_map<uint64_t, std::string> m_NpcNames;
+    // Puppet placings since the perf line last asked: set, and left (already standing there).
+    std::atomic<uint32_t> m_Places { 0 }, m_PlacesSkipped { 0 };
+
+public:
+    std::pair<uint32_t, uint32_t> TakePlaceStats() { return { m_Places.exchange(0), m_PlacesSkipped.exchange(0) }; }
+
+private:
     mutable std::unordered_set<uint64_t> m_TargetIds;
+    // Actors that share their entity id with another: the key each goes by instead (see ListNpcs).
+    std::unordered_map<const void*, uint64_t> m_ActorKeys;
+    uint64_t ActorId(const ZEntityRef& p_Ref) const;
+    std::unordered_map<uint64_t, std::pair<uint32_t, double>> m_PlaceUndone; // puppets their placings don't hold: frames running, told at
     mutable std::unordered_map<uint64_t, int> m_IdCountScratch; // kept to avoid reallocating every scan
     // What the NPC list leaves out (told in the log when it changes, at most every 10 s): actors
     // sharing an id (never synced), and disabled ones (not in the mission yet).

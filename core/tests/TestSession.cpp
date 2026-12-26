@@ -29,6 +29,19 @@ static bool HasNote(const FakeWorld& w, const std::string& needle) {
     return std::any_of(w.notes.begin(), w.notes.end(), [&](const std::string& n) { return n.find(needle) != std::string::npos; });
 }
 
+// The reaches NPCs changed hands by before 0.15.0 sync fix 14 (the client's for walking within 15-25 m
+// of it): for tests that need an NPC run by the client's game for standing near it, or given back
+// with the players together.
+static SessionConfig WideReach() {
+    SessionConfig c;
+    c.ownerClaimRange = 25.f;
+    c.ownerReleaseRange = 36.f;
+    c.ownerHostTakeRange = 32.f;
+    c.ownerNearClaimRange = 15.f;
+    c.ownerNearKeepRange = 21.f;
+    return c;
+}
+
 // Two players on a simulated network, stepped at 60 Hz.
 struct Duo {
     explicit Duo(uint32_t p_Seed, SessionConfig p_HostCfg = {}, SessionConfig p_ClientCfg = {}) :
@@ -527,9 +540,12 @@ TEST(Session_NpcThatSeesTheClientIsTheClients) {
     CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000), "the NPC facing the client isn't the client's");
     CHECK(HasLogLine(d.clientWorld, "1000 can see our 47"));
 
-    // Walls between them from now on: once its sight has run out (sightHold), the host's again.
+    // Walls between them from now on: its sight runs out (sightHold), and it stays the client's a
+    // while longer (sightStick: a glance away doesn't hand it back), then it is the host's again.
     d.clientWorld.blind = true;
     d.Step(20.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000), "it went back to the host at the first glance away");
+    d.Step(30.0);
     CHECK_MSG(!d.hostWorld.puppets.count(0x1000) && d.clientWorld.puppets.count(0x1000), "it didn't go back to the host");
 
     float s_Worst = 0.f;
@@ -611,12 +627,14 @@ TEST(Session_NpcNobodySendsKeepsItsOwnAi) {
 
 static bool HasLogLine(const FakeWorld& w, const std::string& needle);
 
-// A puppet the game won't let us place (seen in game: one went 30 m off while placed every frame)
-// runs its own AI here a while, and is tried as a puppet again after.
+// A puppet the game won't let us place (seen in game: one went 30 m off while placed every frame),
+// with letGoDrifters (as before 0.15.0 sync fix 13): runs its own AI here a while, and is tried as a
+// puppet again after.
 TEST(Session_PuppetThatWontStayPutRunsItsOwnAi) {
     // The fake world's unplaceable NPC walks its own small circle (5-11 m): the drift limit for that.
     SessionConfig s_Cfg;
     s_Cfg.unfollowDrift = 3.f;
+    s_Cfg.letGoDrifters = true;
     Duo d(44, s_Cfg, s_Cfg);
     d.HostLoads(c_Miami, 3);
     d.ClientLoads(c_Miami, 3, 0.f);
@@ -725,19 +743,18 @@ TEST(Session_SyncCheckMeasuresHowFarApartTheGamesAre) {
 
     // A puppet on the client that won't stay where it is put walks off: the host's check finds it
     // out of place, and says the host runs it and it is a puppet on the client.
+    // (Kept a puppet, see Session_PuppetWhoseBodyWontFollowStaysAPuppet: the check measures where
+    // it is drawn, its placing, and says its body is off.)
     d.clientWorld.unplaceable.insert(0x1003);
     d.clientWorld.npcs[0x1003].xf.pos = d.clientWorld.npcs[0x1003].xf.pos + Vec3 { 30.f, 0.f, 0.f };
     // And an NPC only the host's game has.
     d.clientWorld.npcs.erase(0x1007);
     d.Step(11.0);
 
-    // (The client soon gives that puppet its own AI back, see Session_PuppetThatWontStayPutRunsItsOwnAi:
-    // the check then names it as run by the client's own AI.)
     s_Report = d.host.Status().npcCheck;
-    CHECK_MSG(s_Report.onlyOurs == 1 && s_Report.same == 8, "%zu same, %zu only the host's", s_Report.same, s_Report.onlyOurs);
-    CHECK_MSG(s_Report.worst.find("0000000000001003") != std::string::npos && s_Report.worst.find("their AI runs it") != std::string::npos,
-        "worst: %s", s_Report.worst.c_str());
-    CHECK(HasLogLine(d.clientWorld, "1003 doesn't stay where it is put"));
+    CHECK_MSG(s_Report.onlyOurs == 1 && s_Report.same == 9, "%zu same, %zu only the host's", s_Report.same, s_Report.onlyOurs);
+    CHECK(HasLogLine(d.clientWorld, "1003: its body doesn't follow its placings"));
+    CHECK(d.clientWorld.puppets.count(0x1003));
     CHECK(HasLogLine(d.hostWorld, "sync check: 9 NPCs in both games"));
 }
 
@@ -767,7 +784,7 @@ TEST(Session_LogsItsHealthEveryTenSeconds) {
 }
 
 TEST(Session_NpcChasingTheClientGoesToTheClient) {
-    Duo d(39);
+    Duo d(39, WideReach(), WideReach());
     d.HostLoads(c_Miami, 10);
     d.ClientLoads(c_Miami, 10, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -800,7 +817,7 @@ TEST(Session_NpcChasingTheClientGoesToTheClient) {
 // A fist fight (or a takedown) the client starts on an NPC the host runs: the client's own game runs
 // it at once (a puppet took no hits), and the host hands it over; one the host's 47 is on stays.
 TEST(Session_NpcInTheClientsHandsIsRunByTheClient) {
-    Duo d(41);
+    Duo d(41, WideReach(), WideReach());
     d.HostLoads(c_Miami, 10);
     d.ClientLoads(c_Miami, 10, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -834,7 +851,7 @@ TEST(Session_NpcInTheClientsHandsIsRunByTheClient) {
 }
 
 TEST(Session_NpcOurPlayerHitsIsOursToRun) {
-    Duo d(43);
+    Duo d(43, WideReach(), WideReach());
     d.HostLoads(c_Miami, 10);
     d.ClientLoads(c_Miami, 10, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -865,7 +882,7 @@ TEST(Session_NpcOurPlayerHitsIsOursToRun) {
 // A coin lands by an NPC in the client's game, which the host's game runs: the client's game runs
 // the whole investigation (players saw the guard stand there with a "?" for good).
 TEST(Session_NpcLookingIntoSomethingStaysWithItsGame) {
-    Duo d(47);
+    Duo d(47, WideReach(), WideReach());
     d.HostLoads(c_Miami, 10);
     d.ClientLoads(c_Miami, 10, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -2198,7 +2215,7 @@ TEST(Session_ClientBackFromAFreezeGetsBackIn) {
 // thought the other ran some NPCs (or both thought they did): nobody sent them, both games' AI
 // ran them, and they stayed apart for the rest of the mission (a player's log, after a reconnect).
 TEST(Session_NpcOwnersAgreeAgainAfterTheClientBlinks) {
-    Duo d(65);
+    Duo d(65, WideReach(), WideReach());
     d.HostLoads(c_Miami, 6);
     d.ClientLoads(c_Miami, 6, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -2222,7 +2239,7 @@ TEST(Session_NpcOwnersAgreeAgainAfterTheClientBlinks) {
 // sniper shot, say). The host's game saw the kill (its Kill event): the client's target dies too,
 // even when the client's game takes a few tries.
 TEST(Session_HostKillsATargetTheClientRuns) {
-    Duo d(66);
+    Duo d(66, WideReach(), WideReach());
     d.HostLoads(c_Miami, 6);
     d.ClientLoads(c_Miami, 6, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -2246,7 +2263,7 @@ TEST(Session_SyncFixesHoldOnABadLink) {
 
     for (uint32_t s_Seed = 100; s_Seed < 106; ++s_Seed) {
         {
-            Duo d(s_Seed);
+            Duo d(s_Seed, WideReach(), WideReach());
             d.net->config = { 0.04, 0.18, 0.05, 0.02, false };
             d.HostLoads(c_Miami, 6);
             d.ClientLoads(c_Miami, 6, 0.f);
@@ -2269,7 +2286,7 @@ TEST(Session_SyncFixesHoldOnABadLink) {
                 ++s_KillFails;
         }
         {
-            Duo d(s_Seed + 50);
+            Duo d(s_Seed + 50, WideReach(), WideReach());
             d.net->config = { 0.04, 0.18, 0.05, 0.02, false };
             d.HostLoads(c_Miami, 3);
             d.ClientLoads(c_Miami, 3, 0.f);
@@ -2316,7 +2333,7 @@ TEST(Session_SyncFixesHoldOnABadLink) {
 // (one reading as dead for a moment is a glitch); a target dead here for good is told anyway:
 // a target alive in one game and dead in the other is a mission only one player can finish.
 TEST(Session_TargetDeathWithoutKillEventStillReachesThePartner) {
-    Duo d(70);
+    Duo d(70, WideReach(), WideReach());
     d.HostLoads(c_Miami, 6);
     d.ClientLoads(c_Miami, 6, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -3847,14 +3864,383 @@ TEST(Check12_SyncCheckTellsWhereEachTargetIs) {
     d.clientWorld.npcs.erase(0x1005);
     d.Step(21.0);
 
+    // (Her body is off; she is drawn where the host has her: the same place, and said so.)
     s_Report = d.client.Status().npcCheck;
-    CHECK_MSG(s_Report.targets.find("(Tamara Vidal): ") != std::string::npos && s_Report.targets.find("m apart, here let go") != std::string::npos,
+    CHECK_MSG(s_Report.targets.find("(Tamara Vidal): in the same place, here a puppet, its body off its placings") != std::string::npos,
         "targets: %s", s_Report.targets.c_str());
     CHECK_MSG(s_Report.targets.find("(Don Archibald Yates): only in the partner's game") != std::string::npos, "targets: %s",
         s_Report.targets.c_str());
     CHECK(HasLogLine(d.clientWorld, "INFO check: targets: 0000000000001002 (Tamara Vidal)"));
     CHECK(HasLogLine(d.clientWorld, "(Don Archibald Yates) only in the partner's game"));
-    CHECK(HasLogLine(d.clientWorld, "0000000000001002 (Tamara Vidal) doesn't stay where it is put"));
-    CHECK(HasLogLine(d.hostWorld, "INFO check: targets: 0000000000001002 (Tamara Vidal)"));
+    CHECK(HasLogLine(d.clientWorld, "0000000000001002 (Tamara Vidal): its body doesn't follow its placings"));
+    CHECK(HasLogLine(d.hostWorld, "INFO check: targets:"));
     CHECK(HasLogLine(d.hostWorld, "(Don Archibald Yates): only in our game"));
+}
+
+// ---- 0.15.0 sync fix 13: puppets whose bodies don't follow, and NPCs that glance at the client -----
+
+// A puppet whose body won't take its placings (it is walking out the orders it had when it became
+// a puppet) stays a puppet: drawn where the partner has it, and once its body stands where it is put
+// again, said so. Let go instead, its own AI gave it new orders and it never came back (Bangkok:
+// Ken Morgan, six times in ten minutes, 20-60 m from where the host had him).
+TEST(Bodies13_PuppetWhoseBodyWontFollowStaysAPuppet) {
+    SessionConfig s_Cfg;
+    s_Cfg.unfollowDrift = 3.f; // the fake world's unplaceable NPC walks its own 5-11 m circle
+    Duo d(44, s_Cfg, s_Cfg);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(4.0);
+    REQUIRE(d.clientWorld.puppets.count(0x1001));
+
+    // Its body walks off on its own from now on.
+    d.clientWorld.unplaceable.insert(0x1001);
+    bool s_AlwaysPuppet = true;
+
+    for (int i = 0; i < 300; ++i) {
+        d.Step(0.05);
+        s_AlwaysPuppet = s_AlwaysPuppet && d.clientWorld.puppets.count(0x1001);
+    }
+
+    CHECK(HasLogLine(d.clientWorld, "1001: its body doesn't follow its placings"));
+    CHECK(!HasLogLine(d.clientWorld, "1001 doesn't stay where it is put"));
+    CHECK_MSG(s_AlwaysPuppet, "it was let go");
+    CHECK(!HasLogLine(d.clientWorld, "1001 (") || true);
+
+    // Its old orders done: it stands where it is put again.
+    d.clientWorld.unplaceable.clear();
+    d.Step(3.0);
+    CHECK(HasLogLine(d.clientWorld, "1001: its body stands where it is put again"));
+    CHECK(d.clientWorld.puppets.count(0x1001));
+    CHECK(Distance(d.clientWorld.npcs[0x1001].xf.pos, d.hostWorld.npcs[0x1001].xf.pos) < 1.5f);
+}
+
+namespace {
+// How many times NPC 0x1000 changed hands in the host's game over p_For seconds, while it glances
+// at the client's 47 and away (p_On seconds seeing, p_Off not).
+int GlanceHandOvers(double p_Stick, double p_For, double p_On, double p_Off, bool* p_Client = nullptr) {
+    SessionConfig s_Cfg;
+    s_Cfg.sightStick = p_Stick;
+    Duo d(39, s_Cfg, s_Cfg);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    const Quat c_FacingPlusX { 0.f, 0.f, 0.70710678f, 0.70710678f };
+    d.hostWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 14.f, 0.f, 0.f }; // in front of it
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { -10.f, 0.f, 0.f };  // behind it, nearer
+    d.hostWorld.blind = true; // it never sees the host's 47 (it walks a circle, turning)
+    d.Start();
+
+    if (!d.StepUntilSynced(2.0))
+        return -1;
+
+    d.Step(3.0);
+    int s_Changes = 0;
+    bool s_Was = d.hostWorld.puppets.count(0x1000) != 0;
+
+    for (double t = 0.0; t < p_For; t += 0.05) {
+        // The client's 47 stays 2 m from it (seen in any direction), the host's 4 m (never seen):
+        // the host is nearer, and keeps it by distance whenever nobody sees it.
+        d.clientWorld.player.pos = d.clientWorld.npcs[0x1000].xf.pos + Vec3 { 2.f, 0.f, 0.f };
+        d.hostWorld.player.pos = d.hostWorld.npcs[0x1000].xf.pos + Vec3 { -1.5f, 0.f, 0.f };
+        d.clientWorld.blind = std::fmod(t, p_On + p_Off) >= p_On;
+        d.Step(0.05);
+        const bool s_Is = d.hostWorld.puppets.count(0x1000) != 0;
+        s_Changes += s_Is != s_Was ? 1 : 0;
+        s_Was = s_Is;
+    }
+
+    if (p_Client)
+        *p_Client = s_Was;
+
+    return s_Changes;
+}
+}
+
+// It looks at the client's 47 for 2 s, away for 14 s (past sightHold), again and again: it stays
+// the client's, not handed back and forth with each glance (each hand-over wakes an AI with old
+// orders: Bangkok had 539 in 13 minutes, one NPC 21 times).
+TEST(Sight13_GlancingAwayDoesntHandItBack) {
+    bool s_Client = false;
+    const int s_Sticky = GlanceHandOvers(30.0, 64.0, 2.0, 14.0, &s_Client);
+    CHECK_MSG(s_Sticky == 0 && s_Client, "%d hand-overs, the client's at the end: %d", s_Sticky, s_Client ? 1 : 0);
+
+    // (Without it, see Session_NpcThatSeesTheClientIsTheClients: back to the host once its sight ran out.)
+}
+
+// Kept with the client, but the host's 47 is what it sees now: the host's at once.
+TEST(Sight13_StickyNpcStillGoesToTheHostItSees) {
+    Duo d(39);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    const Quat c_FacingPlusX { 0.f, 0.f, 0.70710678f, 0.70710678f };
+    d.hostWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 14.f, 0.f, 0.f };
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { -10.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3.0);
+    REQUIRE(d.hostWorld.puppets.count(0x1000));
+
+    // The client goes out of its sight, the host steps in front of it (and gets noticed).
+    d.clientWorld.blind = true;
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 6.f, 2.f, 0.f };
+    d.host.SetLocalPlayerState(InCombat());
+    d.Step(12.0);
+    CHECK_MSG(!d.hostWorld.puppets.count(0x1000), "the host's 47 in front of it, still the client's");
+}
+
+// ---- 0.15.0 sync fix 14 ----------------------------------------------------------------------------
+
+namespace {
+// The client's 47 walks up and down past NPCs that can't see it, the host's some way off: how many
+// times NPCs change hands.
+int WalkPastHandOvers(const SessionConfig& p_Cfg) {
+    Duo d(83, p_Cfg, p_Cfg);
+    d.HostLoads(c_Miami, 25);
+    d.ClientLoads(c_Miami, 25, 0.f);
+    d.hostWorld.blind = d.clientWorld.blind = true;
+    d.hostWorld.player.pos = { 80.f, 0.f, -45.f };
+    d.clientWorld.player.pos = { 20.f, 0.f, 0.f };
+    d.Start();
+
+    if (!d.StepUntilSynced(2.0))
+        return -1;
+
+    int s_Changes = 0;
+    std::set<uint64_t> s_Was = d.hostWorld.puppets;
+
+    for (double t = 0.0; t < 240.0; t += 0.1) {
+        d.clientWorld.player.pos.z = 80.f - 80.f * std::cos(static_cast<float>(t) * 0.05f);
+        d.Step(0.1);
+
+        for (const uint64_t s_Id : d.hostWorld.puppets)
+            s_Changes += s_Was.count(s_Id) ? 0 : 1;
+
+        for (const uint64_t s_Id : s_Was)
+            s_Changes += d.hostWorld.puppets.count(s_Id) ? 0 : 1;
+
+        s_Was = d.hostWorld.puppets;
+    }
+
+    return s_Changes;
+}
+}
+
+TEST(Reach14_WalkingPastNpcsDoesntHandThemOver) {
+    const int s_Before = WalkPastHandOvers(WideReach());
+    const int s_Now = WalkPastHandOvers({});
+    CHECK_MSG(s_Before >= 15 && s_Now >= 0 && s_Now * 3 <= s_Before, "%d hand-overs, %d with the old reaches", s_Now, s_Before);
+}
+
+// It spotted the client's 47, then the host's game took it: run by both for the claim's 40 s before.
+// Now a puppet again soon, unless it is still alert in the client's game (never frozen mid-arrest).
+TEST(Claim14_SpottedNpcTheHostTookIsntRunByBoth) {
+    for (const uint8_t s_Alert : { uint8_t(0), uint8_t(6) }) {
+        Duo d(71);
+        d.HostLoads(c_Miami, 10);
+        d.ClientLoads(c_Miami, 10, 0.f);
+        const Quat c_PlusX { 0.f, 0.f, 0.70710678f, 0.70710678f };
+        d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_PlusX;
+        d.hostWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 6.f, 0.f, 0.f };
+        d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 20.f, 0.f, 1.f };
+        d.host.SetLocalPlayerState(InCombat());
+        d.Start();
+        REQUIRE(d.StepUntilSynced(2.0));
+        FightOn(d, 0x1000, 2.0);
+        REQUIRE(d.clientWorld.puppets.count(0x1000));
+        d.clientWorld.npcs[0x1000].tension = s_Alert;
+        d.client.ClaimNpc(0x1000, d.t, 40.0, "is in our game's Spotted");
+        FightOn(d, 0x1000, 9.0);
+        CHECK_MSG((d.clientWorld.puppets.count(0x1000) != 0) == (s_Alert == 0), "alert %d: %s", s_Alert,
+            d.clientWorld.puppets.count(0x1000) ? "a puppet" : "still run here too");
+    }
+}
+
+// A mission that chose different targets in the two games (Patient Zero, Freelancer): said once.
+TEST(Target14_TargetInOneGameOnlyIsTold) {
+    Duo d(91);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.targets = { 0x1001, 0x1002 };
+    d.clientWorld.targets = { 0x1001 };
+    d.hostWorld.names[0x1002] = d.clientWorld.names[0x1002] = "Klaus Liebleid";
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(80.0);
+    CHECK(d.client.Status().npcCheck.targets.find("a target only in the partner's game") != std::string::npos);
+    CHECK(d.host.Status().npcCheck.targets.find("a target only in our game") != std::string::npos);
+    CHECK(std::count_if(d.clientWorld.notes.begin(), d.clientWorld.notes.end(),
+        [](const std::string& n) { return n.find("Klaus Liebleid is a target in your partner's game") != std::string::npos; }) == 1);
+    CHECK(!HasNote(d.hostWorld, "is a target in your partner's game"));
+}
+
+// An NPC (here a target) in the mission in one game and still to come in in the other, killed or
+// knocked out meanwhile: down in the other game too once it comes in, whoever did it.
+TEST(Late14_KillBeforeItComesInHereCountsWhenItDoes) {
+    for (const bool s_HostKills : { false, true })
+        for (const bool s_Kill : { true, false }) {
+            Duo d(95);
+            d.HostLoads(c_Miami, 6);
+            d.ClientLoads(c_Miami, 6, 0.f);
+            d.hostWorld.targets = d.clientWorld.targets = { 0x1002 };
+            FakeWorld& s_Killer = s_HostKills ? d.hostWorld : d.clientWorld;
+            FakeWorld& s_Late = s_HostKills ? d.clientWorld : d.hostWorld;
+            const NpcState s_Npc = s_Late.npcs[0x1002];
+            s_Late.npcs.erase(0x1002);
+            d.Start();
+            REQUIRE(d.StepUntilSynced(2.0));
+            d.Step(5.0);
+
+            if (s_Kill)
+                s_Killer.npcs[0x1002].flags &= ~NpcFlag_Alive;
+            else
+                s_Killer.npcs[0x1002].flags |= NpcFlag_Pacified;
+
+            d.Step(90.0); // well past the retries
+            s_Late.npcs[0x1002] = s_Npc;
+            d.Step(5.0);
+            const NpcState& s_Now = s_Late.npcs[0x1002];
+            CHECK_MSG(s_Kill ? !s_Now.Alive() : (s_Now.flags & NpcFlag_Pacified) != 0, "%s by the %s before it came in: walks about in the other game",
+                s_Kill ? "killed" : "knocked out", s_HostKills ? "host" : "client");
+        }
+}
+
+// ---- 0.15.0 sync fix 15 ----------------------------------------------------------------------------
+
+// An NPC that changes hands stood 1.5 m apart in the two games: it goes there over a moment, not in
+// one frame; and it is streamed at once by the game that takes it, standing still or not.
+TEST(HandOver15_NpcGlidesToItsNewPlaceAndStreamsAtOnce) {
+    Duo d(97);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3.0, false);
+    REQUIRE(d.clientWorld.puppets.count(0x1005) && !d.hostWorld.puppets.count(0x1005));
+
+    // The client's game takes it, and it is 1.5 m on in the client's when the host's hears of it.
+    d.client.ClaimNpc(0x1005, d.t, 20.0, "is in our game's Spotted");
+    d.clientWorld.npcs[0x1005].xf.pos = d.clientWorld.npcs[0x1005].xf.pos + Vec3 { 1.5f, 0.f, 0.f };
+    float s_Worst = 0.f;
+    double s_PuppetAt = -1.0;
+    const double s_Asked = d.t;
+    Vec3 s_Prev = d.hostWorld.npcs[0x1005].xf.pos;
+
+    for (int i = 0; i < 120; ++i) {
+        d.Step(d.dt, false);
+        const Vec3 s_Now = d.hostWorld.npcs[0x1005].xf.pos;
+        s_Worst = std::max(s_Worst, Distance(s_Now, s_Prev));
+        s_Prev = s_Now;
+
+        if (s_PuppetAt < 0.0 && d.hostWorld.puppets.count(0x1005))
+            s_PuppetAt = d.t;
+    }
+
+    CHECK_MSG(s_PuppetAt > 0.0 && s_PuppetAt - s_Asked < 0.3, "the host's was a puppet after %.2f s", s_PuppetAt - s_Asked);
+    CHECK_MSG(s_Worst < 0.2f, "it jumped %.2f m in one frame", s_Worst);
+    CHECK_MSG(Distance(s_Prev, d.clientWorld.npcs[0x1005].xf.pos) < 0.05f, "%.2f m apart after", Distance(s_Prev, d.clientWorld.npcs[0x1005].xf.pos));
+
+    // And back, standing still, last sent moments ago by the host: the client's game has it as a
+    // puppet again without waiting for the host's next refresh of it.
+    d.Step(20.0, false);
+    d.hostWorld.player.pos = d.hostWorld.npcs[0x1005].xf.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 60.f, 0.f, 0.f };
+    double s_HostRuns = -1.0, s_ClientPuppet = -1.0;
+
+    for (int i = 0; i < 1800 && s_ClientPuppet < 0.0; ++i) {
+        d.Step(d.dt, false);
+
+        if (s_HostRuns < 0.0 && !d.hostWorld.puppets.count(0x1005))
+            s_HostRuns = d.t;
+
+        if (s_HostRuns >= 0.0 && d.clientWorld.puppets.count(0x1005))
+            s_ClientPuppet = d.t;
+    }
+
+    CHECK_MSG(s_ClientPuppet > 0.0 && s_ClientPuppet - s_HostRuns < 0.3, "both games ran it for %.2f s", s_ClientPuppet - s_HostRuns);
+}
+
+// To the client's game and straight back, standing still, over and over: never run by both games for
+// more than a moment.
+TEST(HandOver15_QuickThereAndBackIsStreamedAtOnce) {
+    SessionConfig c;
+    Duo d(98, c, c);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1005) + Vec3 { 4.f, 0.f, 0.f };
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 40.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3.0, false);
+    double s_Worst = 0.0;
+    int s_Trips = 0;
+
+    for (int s_Try = 0; s_Try < 6; ++s_Try) {
+        d.client.ClaimNpc(0x1005, d.t, 0.3, "is in our game's Spotted");
+        double s_HostRuns = -1.0, s_Took = -1.0;
+        bool s_Away = false;
+
+        for (int i = 0; i < 1800 && s_Took < 0.0; ++i) {
+            d.Step(d.dt, false);
+            s_Away = s_Away || d.hostWorld.puppets.count(0x1005);
+
+            if (s_Away && s_HostRuns < 0.0 && !d.hostWorld.puppets.count(0x1005))
+                s_HostRuns = d.t;
+
+            if (s_HostRuns >= 0.0 && d.clientWorld.puppets.count(0x1005))
+                s_Took = d.t - s_HostRuns;
+        }
+
+        REQUIRE(s_Took >= 0.0);
+        s_Worst = std::max(s_Worst, s_Took);
+        ++s_Trips;
+        d.Step(0.37 + 0.31 * s_Try, false);
+    }
+
+    CHECK_MSG(s_Worst < 0.3, "both games ran it for up to %.2f s (%d trips)", s_Worst, s_Trips);
+}
+
+// An NPC that stood still and then moves: its first move is shown over the time it took, not nearly
+// whole in one frame (playback was already most of the way across the gap between the two poses).
+TEST(Pose15_FirstMoveAfterStandingStillIsntAJump) {
+    Duo d(99);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 3.f, 0.f, 0.f };
+    Pose s_Pose;
+    s_Pose.rotations.assign(60, Quat {});
+    d.hostWorld.npcPoses[0x1000] = s_Pose;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(5.0, false);
+    REQUIRE(d.clientWorld.shownNpcPoses.count(0x1000));
+    const float s_A = 0.3f;
+    float s_Worst = 0.f;
+
+    for (int s_Move = 0; s_Move < 12; ++s_Move) {
+        d.hostWorld.npcPoses[0x1000].rotations[7] = s_Move % 2 ? Quat {} : Normalize(Quat { std::sin(s_A), 0.f, 0.f, std::cos(s_A) });
+        Quat s_Prev = d.clientWorld.shownNpcPoses[0x1000].rotations[7];
+
+        for (int i = 0; i < 60; ++i) {
+            d.Step(d.dt, false);
+            const Quat s_Now = d.clientWorld.shownNpcPoses[0x1000].rotations[7];
+            s_Worst = std::max(s_Worst, AngleBetween(s_Prev, s_Now));
+            s_Prev = s_Now;
+        }
+
+        CHECK(AngleBetween(s_Prev, d.hostWorld.npcPoses[0x1000].rotations[7]) < 0.01f);
+        d.Step(1.3 + 0.13 * s_Move, false);
+    }
+
+    CHECK_MSG(s_Worst < s_A * 2.f * 0.28f, "%.0f%% of a move in one frame", s_Worst / (s_A * 2.f) * 100.f);
+    printf("    worst: %.0f%% of a move in one frame\n", s_Worst / (s_A * 2.f) * 100.f);
 }

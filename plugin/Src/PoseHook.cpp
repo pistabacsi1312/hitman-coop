@@ -24,8 +24,8 @@ void** g_Table = nullptr;
 UpdateFn g_Original = nullptr;
 
 constexpr size_t c_Channels = 2;
-constexpr size_t c_Extras = 64;  // the partner's victim and their NPCs near us (puppets)
-constexpr size_t c_Watched = 40; // our NPCs near the partner, whose poses we send (Session's npcPoseMax and some)
+constexpr size_t c_Extras = 128; // the partner's victim and their NPCs near us (puppets): sync detail "split-screen/LAN" poses 96
+constexpr size_t c_Watched = 104; // our NPCs near the partner, whose poses we send (Session's npcPoseMax and some)
 
 std::atomic<void*> g_Sources[c_Channels] {};
 std::atomic<void*> g_Target { nullptr };
@@ -120,7 +120,11 @@ bool WorldRows(const void* p_World, const PoseHook::Pin& p_Pin, float p_Rows[4][
     if (!p_World || !PeekWorld(p_World, s_Raw))
         return false;
 
-    const auto s_Try = [&](int p_Layout) {
+    // p_Near: within a few metres of the pin, to find the layout. Once found, any distance (up to
+    // a kilometre): a puppet whose body is off walking out its old orders, 20-60 m away, is drawn
+    // where the partner has it all the same (0.15.0 sync fix 13: beyond 6 m it was drawn at its
+    // body, and the players saw it there, out of step).
+    const auto s_Try = [&](int p_Layout, bool p_Near) {
         const int s_Stride = p_Layout == 1 ? 4 : 3;
 
         for (int i = 0; i < 4; ++i)
@@ -131,14 +135,14 @@ bool WorldRows(const void* p_World, const PoseHook::Pin& p_Pin, float p_Rows[4][
             return false;
 
         const float s_X = p_Rows[3][0] - p_Pin.pos[0], s_Y = p_Rows[3][1] - p_Pin.pos[1], s_Z = p_Rows[3][2] - p_Pin.pos[2];
-        return Rigid(p_Rows) && s_X * s_X + s_Y * s_Y + s_Z * s_Z < 36.f;
+        return Rigid(p_Rows) && s_X * s_X + s_Y * s_Y + s_Z * s_Z < (p_Near ? 36.f : 1.0e6f);
     };
 
     if (const int s_Known = g_PinLayout.load(std::memory_order_relaxed))
-        return s_Try(s_Known);
+        return s_Try(s_Known, false);
 
     for (const int s_Layout : { 1, 2 }) {
-        if (s_Try(s_Layout)) {
+        if (s_Try(s_Layout, true)) {
             g_PinLayout.store(s_Layout, std::memory_order_relaxed);
             return true;
         }

@@ -107,6 +107,10 @@ public:
         if (unplaceable.count(p_Id))
             return;
 
+        // Its body still walks out the orders it had when it became a puppet (see legs).
+        if (const auto s_Legs = legsUntil.find(p_Id); s_Legs != legsUntil.end() && s_Legs->second > now)
+            return;
+
         if (auto s_It = npcs.find(p_Id); s_It != npcs.end()) {
             s_It->second.xf = p_Xf;
             npcPhase[p_Id] = PhaseFromPosition(p_Id, p_Xf.pos);
@@ -115,11 +119,21 @@ public:
     }
 
     void SetNpcPuppet(uint64_t p_Id, bool p_Puppet) override {
-        if (p_Puppet)
-            puppets.insert(p_Id);
-        else
+        if (p_Puppet) {
+            // One in legsOneIn walks on for 4 to 30 s (as seen in the game's logs).
+            if (puppets.insert(p_Id).second && legsOneIn > 0 && (p_Id * 7919 + ++legsCount * 104729) % legsOneIn == 0)
+                legsUntil[p_Id] = now + 4.0 + static_cast<double>((p_Id + legsCount) % 27);
+        }
+        else {
             puppets.erase(p_Id);
+            legsUntil.erase(p_Id);
+        }
     }
+
+    // Puppets whose bodies finish their old orders first, whatever the placings say.
+    int legsOneIn = 0;
+    uint64_t legsCount = 0;
+    std::map<uint64_t, double> legsUntil;
 
     void ShowNpcPose(uint64_t p_Id, const coop::Pose& p_Pose) override { shownNpcPoses[p_Id] = p_Pose; }
     void ClearNpcPose(uint64_t p_Id) override { shownNpcPoses.erase(p_Id); }
@@ -140,10 +154,12 @@ public:
     bool KilledHere(uint64_t p_Id) const override { return !noKillEvent.count(p_Id); }
     // Walls everywhere: no NPC sees our player (beyond SessionConfig::sightNear).
     bool blind = false;
+    // Rooms: walls between half of the world's 12 m squares.
+    bool walls = false;
     // NPCs face the way they walk (else they all face this world's up, and see no one beyond
     // sightNear): the soak test, where who they see hands them over all the time.
     bool faceWalk = false;
-    bool LineOfSight(const coop::Vec3&, const coop::Vec3&) const override { return !blind; }
+    bool LineOfSight(const coop::Vec3&, const coop::Vec3&) const override; // blind, walls
 
     // How many KillNpc calls for an NPC do nothing first (the game's kill didn't take: a target
     // in a setpiece or a scripted act, say).
@@ -356,7 +372,10 @@ public:
 
         for (auto& [s_Id, s_Npc] : npcs) {
             // Dead or knocked out: lies where it fell.
-            if (!s_Npc.Alive() || (s_Npc.flags & coop::NpcFlag_Pacified) || puppets.count(s_Id))
+            const auto s_Legs = legsUntil.find(s_Id);
+            const bool s_OnLegs = s_Legs != legsUntil.end() && s_Legs->second > now;
+
+            if (!s_Npc.Alive() || (s_Npc.flags & coop::NpcFlag_Pacified) || (puppets.count(s_Id) && !s_OnLegs))
                 continue;
 
             float& s_Phase = npcPhase[s_Id];
@@ -372,11 +391,15 @@ public:
         }
     }
 
+    // How NPCs are spread out (the map tests set these for each map's size and crowd).
+    static inline float spacing = 40.f;
+    static inline float columns = 5.f;
+
     static float Radius(uint64_t p_Id) { return 5.f + static_cast<float>(p_Id % 7); }
 
     static coop::Vec3 Center(uint64_t p_Id) {
         const float s_I = static_cast<float>(p_Id - 0x1000);
-        return { 40.f * std::fmod(s_I, 5.f), 0.f, 40.f * std::floor(s_I / 5.f) };
+        return { spacing * std::fmod(s_I, columns), 0.f, spacing * std::floor(s_I / columns) };
     }
 
     static coop::Vec3 NpcPosition(uint64_t p_Id, float p_Phase) {
@@ -447,3 +470,15 @@ public:
     std::vector<std::string> notes;
     std::vector<std::string> peerEvents;
 };
+
+inline bool FakeWorld::LineOfSight(const coop::Vec3& a, const coop::Vec3& b) const {
+    if (blind)
+        return false;
+
+    if (!walls)
+        return true;
+
+    const auto s_Cell = [](const coop::Vec3& v) { return static_cast<uint32_t>(static_cast<int>(std::floor(v.x / 12.f))) * 73856093u ^ static_cast<uint32_t>(static_cast<int>(std::floor(v.z / 12.f))) * 19349663u; };
+    const uint32_t s_A = s_Cell(a), s_B = s_Cell(b);
+    return s_A == s_B || ((s_A ^ s_B) >> 3) % 2 == 0;
+}

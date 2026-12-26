@@ -1,0 +1,141 @@
+#pragma once
+
+// Items a mission's objectives wait for each player to pick up in their own game (the data disk, the
+// lab key, the intel...), by repository id: taken by the partner, they stay here for our 47 too. The
+// mod went by an item's type (EachTakesTheirOwn) and one of another type vanished here with the
+// partner's, which left this player's objective impossible to finish. From the missions' own
+// objective definitions (Peacock's contract data, ItemPickedUp).
+
+#include <algorithm>
+#include <cctype>
+#include <iterator>
+#include <string>
+#include <string_view>
+
+namespace coop {
+
+inline constexpr std::string_view c_ObjectiveItems[] = {
+    "0183a8df-60e0-49a3-805e-b86cf6684bf4",
+    "095173c3-fa34-4475-ab45-894777fe40a6",
+    "0cadfa00-6b56-4b2f-96e9-10ac8a0e0a35",
+    "114b91c7-9229-4ba2-897b-e295355522f9",
+    "1199dd3c-1f48-4d2c-97a9-7824ef0b9d93",
+    "12cb6b51-a6dd-4bf5-9653-0ab727820cac",
+    "15291f69-88d0-4a8f-b31b-71605ba5ff38",
+    "170a4b53-04bc-4ede-a1aa-4bfdefd955a9",
+    "195dcd6b-6663-4768-9e0a-c94e244cbea4",
+    "1ad45788-f818-4765-b3f4-fda572d352f4",
+    "1b1f5180-7cf7-406e-97fc-6c1a6e835b9c",
+    "1bf72d0f-cb85-453b-ab50-8a562b036145",
+    "1bfbb69d-c876-4d05-ab0b-f0be63b55b7a",
+    "1cb3588e-2c08-491e-9731-287f6bc335e4",
+    "1d39ca01-761f-45ca-a10f-856c75cb7b47",
+    "21b598b8-ebe9-4adb-b2f3-cac978ed5d4b",
+    "25bc1a6d-c618-43ee-9c1f-81347ed430a6",
+    "264bb993-399a-4a60-9911-7c31cee0a2aa",
+    "27cf551b-46b5-4a79-a506-c18bfd0e1835",
+    "29e96a16-a0c0-4fa5-b438-ceeb3a00fb7e",
+    "2d960bf0-217c-400d-a1ee-f721e18f2926",
+    "2e1a30c5-b1e0-4984-b3f4-67f01f9ebfef",
+    "30fa1ade-386f-49b7-bddd-a23cd912611d",
+    "3350a399-11f3-43dc-a958-562783439474",
+    "34928844-2618-4782-98f5-53222f63e1ef",
+    "39dee301-8480-4d74-a100-9a797297bda7",
+    "40e96ed0-7668-4d65-b88a-f44bfff5f537",
+    "40ec37a8-a973-4b84-b29b-7ddd472a4c51",
+    "4110e5db-4ced-437c-ac1c-7191a9328ff8",
+    "4292fe64-aac6-4bbe-be73-31671640172a",
+    "47592b6d-6a2d-4668-9fb3-c8704e1ba2e1",
+    "49765e76-dea7-4ad4-b502-2bad7727a15f",
+    "49853af0-d50b-4959-a446-15429b1f4530",
+    "4d0d6b2a-dd81-474c-a412-3bf19af8233d",
+    "4f9a1d25-7854-4918-b581-602adb8acdc1",
+    "5066bc16-68f7-4f84-831e-bfb982d670de",
+    "51123583-df1f-44bb-8e9f-dbf094398008",
+    "544d4e8b-644f-43d4-9ad4-978407613018",
+    "575f52db-976a-4824-92ca-379fac456515",
+    "5b28437f-e440-40e0-ba77-426c1ee9fe0c",
+    "5c7474ad-d245-43ca-948d-8800b2324e8c",
+    "5ce2f842-e091-4ead-a51c-1cc406309c8d",
+    "5d2ffdf1-9722-459c-9163-6b9ee3dc250f",
+    "5e042967-19a9-45af-acfb-4ce879eb0483",
+    "60d778e8-9b44-4f61-a62d-f3ddfae9bcea",
+    "62c2ac2e-329e-4648-822a-e45a29a93cd0",
+    "64da56e6-f0ad-40ab-8c8e-5842a924b3f7",
+    "6696a10d-9138-4184-8104-a6c7ec2e0eb1",
+    "6c05ffd3-a02b-45b6-9c05-ac3f6fcc0561",
+    "6d4c88f3-9a09-453c-9a6e-a081f1136bf3",
+    "719ba201-3688-4984-afb0-81dc2cc95ec1",
+    "7366b55d-bfdd-40b7-a333-9e9468f846aa",
+    "74a4f6ee-b465-437c-bef9-3a67c9932853",
+    "74a55a12-b611-4cc2-a485-b78dc9d10cad",
+    "7709c72d-9f1b-4aaa-b2d0-58a6aba93afb",
+    "773e7624-307e-418e-b6cf-f9bc6dc6b295",
+    "77ecaad6-652f-480d-b365-cdf90820a5ec",
+    "7af86858-df9d-478b-b5d8-803379cd165f",
+    "80817803-c62e-4e64-8709-e1acfa23d1ee",
+    "8139d1af-85eb-4212-b9b2-4d4ca5fcf086",
+    "83930544-d8db-4020-901f-ea6017764aaa",
+    "8521184b-4899-4e63-b9d0-e0bf830706a3",
+    "87d60de1-c050-48a1-ba43-9d2dbc052de0",
+    "88503ca5-299d-409a-a7cd-2f0d121f00d3",
+    "8ccc8acd-aa1b-4ef6-9201-4ad3e5dbe2cd",
+    "8d22cea9-68db-458d-a8ee-9937128f1729",
+    "8de01088-ff7d-4841-8828-1ea474f8fed7",
+    "9278d474-0511-469a-9004-146d9b8b69fc",
+    "92a71bd8-471e-49c9-b698-16771121ac05",
+    "9488fa1e-10e1-49c9-bb24-6635d2e5bd49",
+    "95d1c5bd-72de-4236-97c0-b96fc5d92fa8",
+    "9baffee9-f633-4a7c-a90f-36876f143302",
+    "a2b90ea0-a4b9-4ce6-b5e5-2b36b12d5970",
+    "a49fe9f6-aa5a-4000-8aec-2902ab57b4b7",
+    "ab38355b-bc1a-45ff-bc5e-ede19868a574",
+    "acc9d7b8-80f1-4bb0-ba81-3a69b09e0543",
+    "b466cdbe-54ab-40ab-aa38-9120324d0a7d",
+    "b5cc311f-a74d-46b2-a800-399440d60922",
+    "b8cc729a-1a80-4e63-97c9-adfc26954afe",
+    "bbdc0994-8f05-42d7-9863-d2d638f1cc7f",
+    "bcea911f-fa04-45b4-8ba0-a308101aa190",
+    "bf102062-f894-484f-9beb-8872a7295fb3",
+    "bff406b1-df92-4f7c-9b4c-2aad1a57ee41",
+    "c32b0b0d-8265-4a0d-8800-2ebe011a4441",
+    "cc35522e-98db-4b11-bb96-0e9a61013c14",
+    "ccdd6689-092d-49b2-85f8-416a02e25566",
+    "cdab8f33-0491-497c-91c2-316c77d59e55",
+    "cf0926a6-f277-469f-9e35-2c670cd85435",
+    "d0a41743-5780-48cd-a8aa-32cea9b3d8ef",
+    "d12fc231-020b-4673-a7b8-3789ed9fee93",
+    "d1a8a3b4-8fb7-4801-8e6d-af354ba03646",
+    "d2b55056-e543-4c0e-85f5-eddf96a8a3df",
+    "d307293d-5e96-439a-b791-105ff432e75b",
+    "d3a39873-f0da-4716-aaeb-3cdad45d7c0e",
+    "d73251b4-4860-4b5b-8376-7c9cf2a054a2",
+    "dae3ef0b-8fac-43d2-86e0-d7e55fa20530",
+    "e2b50b2e-dc67-499c-8d9c-52a4ac747051",
+    "e303a7f6-2f5e-4c2f-84df-f851c14583a5",
+    "e312a416-5b56-4cb5-8994-1d4bc82fbb84",
+    "e57be352-85ef-4250-9cfe-76a7e00eb2a3",
+    "e5bde241-5958-496d-9d2d-39932fe93123",
+    "e74dfd73-6051-4490-bfc2-401d4b54421a",
+    "e8e5a310-30c3-4351-bc62-586899d106e0",
+    "edb24f5f-53f6-4d7b-bcc6-05cdacaa28e5",
+    "edd82229-9984-45db-802f-8584ecf38ef3",
+    "eed632e8-95c4-4506-bf25-ba2b248c67b4",
+    "ef155ff9-4abf-4b8e-b1f0-8b4989fa95da",
+    "f0f9747b-d723-4b2f-b929-1741b347af89",
+    "f301f605-007c-4fe1-aa99-a8cd2cae033f",
+    "f7bf52eb-aebc-4449-9884-1d55abb1ac7e",
+    "f8b7e382-6893-48b5-b34e-aec668d20564",
+    "f9d471fc-a3d0-49bd-8e2d-af7fb8cedf6f",
+    "fa2b936a-7c8c-4e30-a495-6f2e95ae03a7",
+    "fba6e133-78d1-4af1-8450-1ff30466c553",
+};
+
+inline bool IsObjectiveItem(std::string p_RepositoryId) {
+    for (char& c : p_RepositoryId)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    return std::binary_search(std::begin(c_ObjectiveItems), std::end(c_ObjectiveItems), std::string_view(p_RepositoryId));
+}
+
+} // namespace coop

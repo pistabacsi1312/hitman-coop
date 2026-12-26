@@ -5,6 +5,7 @@
 #include "CrashTrace.h"
 #include "BlackBox.h"
 #include "GameTweaks.h"
+#include "ScriptDice.h"
 #include "WorldScript.h"
 #include "CrashGuards.h"
 #include "GamePause.h"
@@ -151,12 +152,14 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
             s_Pins.aligned, s_Pins.unusable,
             s_Pins.layout == 0 ? ", world matrix not recognised yet" : PoseHook::PinsOn() ? "" : ", switched off");
 
+    const auto [s_Places, s_PlacesLeft] = m_World.TakePlaceStats();
+
     if (CoopLog::On(coop::LogLevel::Info) && w.frames > 0)
         CoopLog::Fmt(coop::LogLevel::Info, "perf",
             "%.0f fps (frames %.1f ms on average, the slowest %.0f ms), the mod %.2f ms a frame (the slowest %.1f ms)%s | in a mission: %s, "
-            "%zu puppets, their AI skipped %u times%s%s",
+            "%zu puppets, their AI skipped %u times, placed %.0f/s (%.0f/s already standing there)%s%s",
             w.frames / s_Span, w.frameSum / w.frames * 1000.0, w.frameMax * 1000.0, w.modSum / w.frames, w.modMax,
-            m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow,
+            m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow, s_Places / s_Span, s_PlacesLeft / s_Span,
             s_Puppets > 0 && s_SkippedNow == 0 ? " (PUPPETS' AI ISN'T BEING SKIPPED: they run their own AI against the partner's positions)" : "",
             s_PinText);
 
@@ -288,6 +291,17 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
     }).detach();
 }
 
+// In the game's own order of a frame (EFrameUpdatePriority): the actors' AI is 72, what follows it for
+// them 74, physics 80; 97 is what draws the far ones, and should find them where they belong.
+static constexpr int c_LatePriority = 96;
+
+void HitmanCoop::OnFrameLate(const SGameUpdateEvent&) {
+    std::lock_guard s_Lock(m_SessionMutex);
+
+    if (m_Session && m_Session->Active() && m_FrameStatus.synced)
+        m_World.PlaceStrayPuppets();
+}
+
 HitmanCoop::~HitmanCoop() {
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
@@ -295,6 +309,8 @@ HitmanCoop::~HitmanCoop() {
     if (m_FrameUpdateRegistered) {
         const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Delegate(this, &HitmanCoop::OnFrameUpdate);
         Globals::GameLoopManager->UnregisterFrameUpdate(s_Delegate, 1, EUpdateMode::eUpdateAlways);
+        const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Late(this, &HitmanCoop::OnFrameLate);
+        Globals::GameLoopManager->UnregisterFrameUpdate(s_Late, c_LatePriority, EUpdateMode::eUpdatePlayMode);
     }
 
     std::lock_guard s_Lock(m_SessionMutex);
@@ -324,6 +340,9 @@ void HitmanCoop::Init() {
     Hooks::ZApplicationEngineWin32_OnMainWindowActivated->AddDetour(this, &HitmanCoop::OnWindowActivated);
     // The script sync (WorldScript.h). [sync] scripted_actions = false: watched, never shared.
     WorldScript::SetShared(GetSettingBool("sync", "scripted_actions", true));
+    m_ClockOn = GetSettingBool("sync", "clocks", true);
+    m_World.m_ScriptDice = GetSettingBool("sync", "same_dice", true);
+    m_World.m_LatePlace = GetSettingBool("sync", "late_place", true);
     Hooks::SignalOutputPin->AddDetour(this, &HitmanCoop::OnSignalOutputPin);
     m_World.m_EventHook = [this](const std::string& p_Name, const std::string& p_Json) { return OnTeamEvent(p_Name, p_Json); };
 
@@ -524,6 +543,8 @@ void HitmanCoop::OnEngineInitialized() {
     // eUpdateAlways keeps the connection alive while the game is paused or in menus.
     const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Delegate(this, &HitmanCoop::OnFrameUpdate);
     Globals::GameLoopManager->RegisterFrameUpdate(s_Delegate, 1, EUpdateMode::eUpdateAlways);
+    const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Late(this, &HitmanCoop::OnFrameLate);
+    Globals::GameLoopManager->RegisterFrameUpdate(s_Late, c_LatePriority, EUpdateMode::eUpdatePlayMode);
     m_FrameUpdateRegistered = true;
     m_Test.Trace("engine initialized, frame update registered");
 }
@@ -628,6 +649,7 @@ void HitmanCoop::LoadSettings() {
         // The keyboard and mouse player's copy (the handler says; without it, the hosting copy,
         // player 1's): it keeps them while neither copy's window is in front (Nucleus' input lock).
         m_SplitKeyboard = GetSettingBool("splitscreen", "keyboard", s_Mode == coop::AutoMode::Host);
+        m_SplitScreen = s_Mode != coop::AutoMode::Off;
     }
 
     m_AutoUpdate = GetSettingBool("general", "auto_update", true);
@@ -710,7 +732,7 @@ void HitmanCoop::LoadSettings() {
     m_RadarSize = std::clamp(static_cast<float>(GetSettingDouble("general", "radar_size", 1.0)), 0.6f, 2.f);
     m_MaxMarks = std::clamp(static_cast<int>(GetSettingInt("marks", "per_player", 1)), 1, 3);
     m_MarkSeconds = std::clamp(static_cast<int>(GetSettingInt("marks", "seconds", 20)), 10, 120);
-    m_SyncQuality = std::clamp(static_cast<int>(GetSettingInt("npcs", "sync_quality", 1)), 0, 2);
+    m_SyncQuality = std::clamp(static_cast<int>(GetSettingInt("npcs", "sync_quality", 1)), 0, 3);
 
     const uint32_t s_Colour = static_cast<uint32_t>(GetSettingInt("general", "colour", 0x6EC8FF)) & 0xFFFFFF;
     m_Colour[0] = ((s_Colour >> 16) & 0xFF) / 255.f;
@@ -1069,6 +1091,30 @@ bool HitmanCoop::OnTeamEvent(const std::string& p_Name, const std::string& p_Jso
         return true;
     }
 
+    if (p_Name == "Coop_Dice") {
+        // The host's seed. Taken once our level's things are found (see UpdateDice).
+        m_DiceSeed = static_cast<uint32_t>(std::strtoul(p_Json.c_str(), nullptr, 10));
+        m_DiceAgreed = false;
+        return true;
+    }
+
+    if (p_Name == "Coop_DiceTaken") {
+        if (m_DiceSeed && static_cast<uint32_t>(std::strtoul(p_Json.c_str(), nullptr, 10)) == m_DiceSeed && !m_DiceAgreed && ScriptDice::IsReady()) {
+            m_DiceAgreed = true;
+            ScriptDice::SetSeed(m_DiceSeed);
+            CoopLog::Fmt(coop::LogLevel::Info, "dice", "seed %u in both games: %s", m_DiceSeed, ScriptDice::Describe().c_str());
+        }
+
+        return true;
+    }
+
+    if (p_Name == "Coop_Clock") {
+        if (coop::ClockNews s_News; m_ClockOn && coop::DecodeClock(p_Json, s_News))
+            m_Clock.Peer(s_News, s_Now, m_FrameStatus.stats.rttMs / 1000.0);
+
+        return true;
+    }
+
     if (p_Name == "Coop_Signal") {
         for (int i = 0; i < Signal_Count; ++i) {
             if (p_Json == c_SignalKeys[i]) {
@@ -1126,6 +1172,124 @@ void HitmanCoop::ReadyCheck(double p_Now) {
     m_ReadyAskedAt = p_Now;
     m_Session->SendMissionEvent("Coop_ReadyCheck", "");
     m_World.Notify("Ready check sent to " + m_FrameStatus.peerName + ".");
+}
+
+void HitmanCoop::UpdateClock(double p_Now, const SGameUpdateEvent& p_Update) {
+    auto* s_Time = Globals::GameTimeManager;
+
+    if (!s_Time)
+        return;
+
+    const float s_Current = s_Time->m_fGameTimeMultiplier;
+    const double s_Game = s_Time->m_tGameTime.ToSeconds();
+    const bool s_On = m_ClockOn && !m_ClockUseless && m_FrameStatus.synced && m_World.IsInScene() && m_MissionClock.Known() && m_Session;
+    double s_Want = 1.0;
+
+    if (s_On) {
+        const double s_Mission = m_MissionClock.At(s_Game);
+        const double s_GameDelta = p_Update.m_GameTimeDelta.ToSeconds();
+        const double s_RealDelta = p_Update.m_RealTimeDelta.ToSeconds();
+        const bool s_Paused = s_Time->m_bPaused || GamePause::MenuOpen() || GamePause::Holding() || s_GameDelta <= 0.0;
+        const bool s_Normal = s_Current > 0.89f && s_Current < 1.11f;
+
+        if (m_Clock.SendDue(p_Now))
+            m_Session->SendMissionEvent("Coop_Clock", coop::EncodeClock({ s_Mission, p_Now, s_Paused ? 0.0 : std::clamp<double>(s_Current, 0.0, 10.0) }));
+
+        s_Want = m_Clock.Speed(s_Mission, p_Now, !s_Paused && s_Normal);
+
+        // Does the game take it? Over 4 s of ordinary frames, its clock against the real one.
+        if (std::fabs(s_Want - 1.0) > 0.015 && !s_Paused && s_Normal && s_RealDelta > 0.0 && s_RealDelta < 0.05 && std::fabs(s_Current - s_Want) < 0.01) {
+            m_ClockCheckReal += s_RealDelta;
+            m_ClockCheckGame += s_GameDelta;
+            m_ClockCheckWant += s_RealDelta * s_Want;
+
+            if (m_ClockCheckReal > 4.0) {
+                const double s_Got = (m_ClockCheckGame - m_ClockCheckReal) / (m_ClockCheckWant - m_ClockCheckReal);
+                m_ClockUseless = s_Got < 0.4 || s_Got > 1.6;
+                CoopLog::Fmt(m_ClockUseless ? coop::LogLevel::Warn : coop::LogLevel::Debug, "clock", "speed asked %.3f, the game ran at %.3f%s",
+                    m_ClockCheckWant / m_ClockCheckReal, m_ClockCheckGame / m_ClockCheckReal,
+                    m_ClockUseless ? ": it doesn't take it, the clocks are left alone from now on" : "");
+                m_ClockCheckReal = m_ClockCheckGame = m_ClockCheckWant = 0.0;
+            }
+        }
+
+        if (m_Clock.HavePeer() && (m_Clock.Correcting() != m_ClockWas || p_Now - m_ClockLogAt > 30.0)) {
+            m_ClockWas = m_Clock.Correcting();
+            m_ClockLogAt = p_Now;
+            CoopLog::Fmt(coop::LogLevel::Info, "clock", "mission time %.1f s, the partner's is %.2f s %s%s", s_Mission, std::fabs(m_Clock.Diff()),
+                m_Clock.Diff() < 0.0 ? "behind" : "ahead", m_Clock.TooFarApart() ? ": too far apart to put right, left alone" :
+                m_Clock.Correcting() ? (s_Want > 1.0 ? ": our game runs a little faster until they agree" : ": our game runs a little slower until they agree") : "");
+        }
+    }
+    else {
+        m_Clock.Reset();
+        m_ClockWas = false;
+    }
+
+    // (Also back to normal the moment we are no longer together, or the setting is off. Left alone
+    // altogether where the mod never touched it.)
+    if (float s_Set; (s_On || m_ClockSet) && m_GameSpeed.Set(s_Want, s_Current, s_Set)) {
+        s_Time->m_fGameTimeMultiplier = s_Set;
+        m_ClockSet = s_Set != 1.f;
+    }
+}
+
+void HitmanCoop::UpdateDice(double p_Now) {
+    const bool s_Clock = m_MissionClock.Known() && Globals::GameTimeManager;
+    const double s_Game = s_Clock ? Globals::GameTimeManager->m_tGameTime.ToSeconds() : 0.0;
+    const double s_Mission = s_Clock ? m_MissionClock.At(s_Game) : -1.0;
+    ScriptDice::Update(s_Clock ? s_Game - s_Mission : 0.0, s_Clock, p_Now);
+
+    if (!m_FrameStatus.synced || !m_Session || !m_World.IsInScene() || !m_World.m_ScriptDice || !m_ClockOn) {
+        // Apart: the game's own dice again. (A new mission has none of ours to begin with.)
+        if (ScriptDice::Seed())
+            ScriptDice::SetSeed(0);
+
+        m_DiceSeed = 0;
+        m_DiceAgreed = false;
+        m_DiceAskedAt = -100.0;
+        return;
+    }
+
+    // Restarted, or a new mission: agreed anew.
+    if (m_DiceAgreed && !ScriptDice::Seed()) {
+        m_DiceAgreed = false;
+        m_DiceSeed = m_FrameStatus.role == coop::SessionRole::Host ? 0 : m_DiceSeed;
+    }
+
+    if (m_DiceAgreed) {
+        if (p_Now - m_DiceLogAt > 120.0) {
+            m_DiceLogAt = p_Now;
+            CoopLog::Fmt(coop::LogLevel::Debug, "dice", "%s", ScriptDice::Describe().c_str());
+        }
+
+        return;
+    }
+
+    // Only near the start of the mission: later on each script has gone its own way already, and
+    // changing the order it goes on in could only send it where it has been.
+    if (!ScriptDice::IsReady() || s_Mission < 0.0 || s_Mission > 90.0)
+        return;
+
+    if (m_FrameStatus.role == coop::SessionRole::Host) {
+        if (p_Now - m_DiceAskedAt > 2.0) {
+            m_DiceAskedAt = p_Now;
+
+            if (!m_DiceSeed) {
+                LARGE_INTEGER s_Count;
+                QueryPerformanceCounter(&s_Count);
+                m_DiceSeed = coop::DiceRoll(static_cast<uint32_t>(s_Count.QuadPart), static_cast<uint64_t>(s_Count.QuadPart), 1) | 1u;
+            }
+
+            m_Session->SendMissionEvent("Coop_Dice", std::to_string(m_DiceSeed));
+        }
+    }
+    else if (m_DiceSeed) {
+        m_DiceAgreed = true;
+        ScriptDice::SetSeed(m_DiceSeed);
+        m_Session->SendMissionEvent("Coop_DiceTaken", std::to_string(m_DiceSeed));
+        CoopLog::Fmt(coop::LogLevel::Info, "dice", "seed %u in both games: %s", m_DiceSeed, ScriptDice::Describe().c_str());
+    }
 }
 
 void HitmanCoop::StartCountdown(double p_Now) {
@@ -1399,7 +1563,37 @@ void HitmanCoop::UpdateWaitForPartner(double p_Now, const coop::SessionStatus& p
         }
     }
 
-    GamePause::SetWaitPause(m_Waiting);
+    // Both in, but they opened a menu before the mission got going: ours waits (0.15.0 sync fix 19).
+    bool s_Hold = false;
+
+    if (double s_Theirs = 0.0; m_WaitForPartnerSetting && m_ClockOn && p_Status.synced && m_World.IsInScene() && !m_Waiting && m_MissionClock.Known() &&
+        Globals::GameTimeManager && m_Clock.PeerMission(s_Theirs))
+        s_Hold = coop::WaitAtStart(p_Status.peerPaused, s_Theirs, m_MissionClock.At(Globals::GameTimeManager->m_tGameTime.ToSeconds()), m_StartHeldFor);
+
+    if (!p_Status.synced)
+        m_StartHeldFor = 0.0;
+
+    if (s_Hold && !m_StartHold)
+        m_SkipWait = false;
+
+    // "Start without them" pressed: not held again in this mission.
+    if (s_Hold && m_SkipWait) {
+        m_StartHeldFor = 1e6;
+        s_Hold = false;
+    }
+
+    if (s_Hold != m_StartHold) {
+        m_StartHold = s_Hold;
+        m_WaitStart = p_Now;
+        CoopLog::Info("pause", s_Hold ? "the partner has a menu open as the mission begins: ours waits for them" : "the start's wait is over");
+        m_World.Notify(s_Hold ? p_Status.peerName + " has a menu open. The mission starts for both when they close it. Press " + WindowKey() + " to start without them."
+                              : "Go!");
+    }
+    else if (s_Hold)
+        m_StartHeldFor += std::clamp(p_Now - m_StartHoldSeen, 0.0, 1.0);
+
+    m_StartHoldSeen = p_Now;
+    GamePause::SetWaitPause(m_Waiting || m_StartHold);
 }
 
 void HitmanCoop::ProcessCommands(double p_Now) {
@@ -1547,6 +1741,9 @@ void HitmanCoop::ProcessCommands(double p_Now) {
         // Tuned (version 11): suspicion first, quicker hand-overs, alerts carried across, calm
         // players taken over close up only. [sync] npcs_by_sight_tuned = false: as version 10.
         s_Config.sightTuned = GetSettingBool("sync", "npcs_by_sight_tuned", true);
+        // A puppet whose body doesn't follow its placings: kept a puppet, drawn in place (0.15.0 sync
+        // fix 13). [npcs] let_go_drifters = true: given its own AI a while, as before.
+        s_Config.letGoDrifters = GetSettingBool("npcs", "let_go_drifters", false);
 
         if (!s_Config.sightTuned)
             s_Config.sightInterval = 0.25;
@@ -1807,8 +2004,13 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     }
 
     if (m_Session) {
-        if (s_JustEntered)
+        if (s_JustEntered) {
             m_Session->OnLocalSceneLoaded();
+
+            // A mission with a partner about: what the stand-in needs, before the mission is on screen.
+            if (m_Session->Active() && SdkWorld::IsMissionScene(m_World.CurrentScene().scene))
+                m_World.PrepareStandIn();
+        }
 
         auto& s_Policy = m_Session->Config().npcPolicy;
         s_Policy.localBubble = m_LocalBubbleSetting;
@@ -1821,18 +2023,42 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
 
         // How much NPC detail goes to the partner (Settings): less for a slow connection, more for a LAN.
         // (These overrode Session's own defaults every frame: 0.13.94's "32 NPCs within 50 m" against
-        // moonwalking never reached a game, which kept posing 10 within 35 m. Normal is that now; the
-        // most is what PoseHook has room for, 40.)
+        // moonwalking never reached a game, which kept posing 10 within 35 m. Normal is that now.)
+        // Split-screen / LAN (0.15.0 sync fix 13): 96 NPCs within 90 m. An NPC without a pose walks
+        // on its own legs, on the orders it had when it became a puppet (sliding, moonwalking): with
+        // 40 posed, 250 of Bangkok's 290 puppets did. Split-screen always uses it: both copies are
+        // on one PC, nothing goes over a network.
         static constexpr struct {
             double npc, pose;
             size_t poses;
             float range;
-        } c_Quality[] = { { 1.0 / 10.0, 1.0 / 8.0, 16, 35.f }, { 1.0 / 15.0, 1.0 / 12.0, 32, 50.f }, { 1.0 / 20.0, 1.0 / 15.0, 40, 60.f } };
-        const auto& s_Quality = c_Quality[std::clamp(m_SyncQualitySetting.load(), 0, 2)];
+        } c_Quality[] = { { 1.0 / 10.0, 1.0 / 8.0, 16, 35.f }, { 1.0 / 15.0, 1.0 / 12.0, 32, 50.f }, { 1.0 / 20.0, 1.0 / 15.0, 40, 60.f },
+            { 1.0 / 20.0, 1.0 / 15.0, 96, 90.f } };
+        const int s_Level = m_SplitScreen ? 3 : std::clamp(m_SyncQualitySetting.load(), 0, 3);
+        const auto& s_Quality = c_Quality[s_Level];
         s_Config.npcInterval = s_Quality.npc;
         s_Config.npcPoseInterval = s_Quality.pose;
         s_Config.npcPoseMax = s_Quality.poses;
         s_Config.npcPoseRange = s_Quality.range;
+
+        // On one PC (or a LAN) there is no line to spare: every NPC near the partner gets its
+        // animation every round, positions 30 times a second, both players 60. The nearest 8 got
+        // theirs every round and the others every second or third, and an NPC is shown as far
+        // behind as its slowest stream: 200 ms (split-screen logs), 75 with these (0.15.0 sync fix 15).
+        {
+            static const coop::SessionConfig c_Usual;
+            const bool s_Most = s_Level == 3;
+            s_Config.npcInterval = s_Most ? 1.0 / 30.0 : s_Quality.npc;
+            s_Config.npcPoseInterval = s_Most ? 1.0 / 20.0 : s_Quality.pose;
+            s_Config.npcPoseFullRate = s_Most ? s_Quality.poses : c_Usual.npcPoseFullRate;
+            s_Config.npcPoseNear = s_Most ? 95.f : c_Usual.npcPoseNear;
+            s_Config.npcPoseMid = s_Most ? 95.f : c_Usual.npcPoseMid;
+            s_Config.npcPoseFullBudget = s_Most ? 12 : c_Usual.npcPoseFullBudget;
+            s_Config.npcFarRange = s_Most ? 95.f : c_Usual.npcFarRange;
+            s_Config.npcMoveThreshold = s_Most ? 0.02f : c_Usual.npcMoveThreshold;
+            s_Config.avatarInterval = s_Most ? 1.0 / 60.0 : c_Usual.avatarInterval;
+            s_Config.interpolationMin = s_Most ? 0.06 : c_Usual.interpolationMin;
+        }
         UpdatePlayerState();
 
         const float s_Dt = static_cast<float>(std::min(p_UpdateEvent.m_RealTimeDelta.ToSeconds(), 0.25));
@@ -1915,6 +2141,8 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
 
     m_World.UpdatePauseCap();
     UpdateWaitForPartner(s_Now, m_FrameStatus);
+    UpdateClock(s_Now, p_UpdateEvent);
+    UpdateDice(s_Now);
     m_World.UpdateRestart(m_LevelState == static_cast<int>(ZLevelManager::EGameState::EGS_Playing));
 
     // What the world tells the partner itself (a body's clothes taken, an item dropped). Kept while
@@ -2478,7 +2706,7 @@ void HitmanCoop::PublishStatus() {
     m_Overlay = std::move(s_Overlay);
     m_OverlayReconnecting = m_Reconnecting;
     m_OverlayOurs = m_Tally.State();
-    m_OverlayWaiting = m_Waiting;
+    m_OverlayWaiting = m_Waiting || m_StartHold;
     m_OverlayWaitLeft = c_WaitMax - (s_Now - m_WaitStart);
     m_OverlayTogether = m_SyncedSince < 0.0 ? -1.0 : s_Now - m_SyncedSince;
     m_OverlayCountdownEnd = m_CountdownEnd;
@@ -2613,6 +2841,7 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, u
     else if (s_Kind != WorldScript::Value_None && s_Kind != WorldScript::Value_Other && p_Data.GetData())
         std::memcpy(&s_Bits, p_Data.GetData(), sizeof(s_Bits));
 
+    ScriptDice::OnOutputPin(p_Entity.m_pObj, p_PinId);
     WorldScript::OnOutputPin(p_Entity.m_pObj, p_PinId, s_Kind, s_Bits, s_Type);
     return HookResult<bool>(HookAction::Continue());
 }
@@ -2763,6 +2992,16 @@ DEFINE_PLUGIN_DETOUR(
         // A body put away by our 47 (see SdkWorld::OnGameBodyHidden).
         if (s_Name == "BodyHidden")
             m_World.OnGameBodyHidden(s_Json);
+
+        // When it is in the mission, for its clock (see UpdateClock).
+        if (const size_t s_Stamp = s_Json.find("\"Timestamp\":"); s_Stamp != std::string::npos && Globals::GameTimeManager) {
+            char* s_End = nullptr;
+            const char* s_From = s_Json.c_str() + s_Stamp + 12;
+            const double s_At = std::strtod(s_From, &s_End);
+
+            if (s_End != s_From && s_At >= 0.0 && s_At < 1e6)
+                m_MissionClock.Event(s_At, Globals::GameTimeManager->m_tGameTime.ToSeconds());
+        }
 
         // Every event of our own game, in the flight recorder (the start of it: who, what).
         {

@@ -21,6 +21,8 @@ class ZTemplateEntityFactory;
 #include "SdkWorld.h"
 #include "TestChannel.h"
 #include "Updater.h"
+#include "coop/ClockSync.h"
+#include "coop/SharedDice.h"
 #include "coop/AutoSession.h"
 #include "coop/GameEvents.h"
 #include "coop/RelaySocket.h"
@@ -79,6 +81,8 @@ private:
     std::shared_ptr<BugReportState> m_BugReport = std::make_shared<BugReportState>();
 
     void OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent);
+    // The same frame again, after the game's AI, movement and physics (0.15.0 sync fix 18).
+    void OnFrameLate(const SGameUpdateEvent& p_UpdateEvent);
     void ProcessCommands(double p_Now);
     void PublishStatus();
     void LoadSettings();
@@ -146,6 +150,25 @@ private:
     bool OnTeamEvent(const std::string& p_Name, const std::string& p_Json);
     void ReadyCheck(double p_Now);
     void StartCountdown(double p_Now);
+
+    // The two missions' clocks kept in step, so countdowns and script timers are (0.15.0 sync fix 16).
+    void UpdateClock(double p_Now, const SGameUpdateEvent& p_Update);
+    coop::ClockSync m_Clock;
+    coop::MissionClock m_MissionClock;
+    coop::GameSpeed m_GameSpeed;
+    bool m_ClockSet = false;          // the game's speed is a value of ours
+    bool m_ClockOn = true;            // [sync] clocks
+    bool m_ClockUseless = false;      // the game doesn't take the speed it is given
+    bool m_ClockWas = false;          // correcting, as last logged
+    double m_ClockCheckReal = 0.0, m_ClockCheckGame = 0.0, m_ClockCheckWant = 0.0;
+    double m_ClockLogAt = 0.0;
+
+    // One seed for the dice of the mission's script in both games (0.15.0 sync fix 17).
+    void UpdateDice(double p_Now);
+    double m_DiceAskedAt = -100.0;
+    double m_DiceLogAt = 0.0;
+    uint32_t m_DiceSeed = 0;          // the host's offer, or what the host offered us
+    bool m_DiceAgreed = false;
     void SendSignal(double p_Now, int p_Signal);
     double m_ReadyAskedAt = -100.0;        // we asked
     double m_PartnerAskedReadyAt = -100.0; // they asked, not answered yet
@@ -192,6 +215,8 @@ private:
     void UpdateWaitForPartner(double p_Now, const coop::SessionStatus& p_Status);
     double m_WaitEligibleUntil = 0.0;
     bool m_Waiting = false;
+    bool m_StartHold = false;         // held at the start for the partner's menu (coop::WaitAtStart)
+    double m_StartHeldFor = 0.0, m_StartHoldSeen = 0.0;
     double m_WaitStart = 0.0;
     double m_PeerBusySeenAt = -100.0;
     std::atomic<bool> m_SkipWait { false };
@@ -277,6 +302,7 @@ private:
     // [splitscreen] mode = host | join, address = where the hosting copy is (127.0.0.1:<port>).
     coop::AutoSession m_AutoSession;
     bool m_SplitKeyboard = true; // split-screen: this copy is the keyboard and mouse player's
+    std::atomic<bool> m_SplitScreen { false }; // started by the split-screen handler (both copies on this PC)
     std::string m_AutoAddress;
     void UpdateAutoSession(double p_Now);
 
@@ -418,7 +444,7 @@ private:
     float m_RadarSize = 1.f;
     int m_MaxMarks = 1;
     int m_MarkSeconds = 20;
-    int m_SyncQuality = 1;    // low, normal, high
+    int m_SyncQuality = 1;    // low, normal, high, split-screen/LAN
     float m_Colour[3] = { 0.43f, 0.78f, 1.f };
     char m_QuickBuffers[8][64] {};
     bool m_Sounds = true;

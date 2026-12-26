@@ -53,6 +53,7 @@ struct Fired {
     uint32_t pin;
     int kind = Value_None;
     uint32_t bits = 0; // the value's bytes (int32, bool, float32, uint32)
+    uint64_t at = 0; // when, ms (GetTickCount64)
 };
 // What our player set off since the last call (the game's main thread).
 bool Take(std::vector<Fired>& p_Out);

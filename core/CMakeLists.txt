@@ -83,6 +83,9 @@ if (COOP_BUILD_TESTS)
             tests/TestSession.cpp
             tests/TestPlugin.cpp
             tests/TestSplitScreen.cpp
+            tests/TestMaps.cpp
+            tests/TestClock.cpp
+            tests/TestDice.cpp
     )
 
     target_link_libraries(coop_tests PRIVATE coop_core)

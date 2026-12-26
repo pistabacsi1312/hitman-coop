@@ -1981,10 +1981,10 @@ void HitmanCoop::DrawSettingsTab() {
         ImGui::SetNextItemWidth(s_Field);
         s_Changed |= ImGui::InputInt("Direct UDP port", &m_Port);
         m_Port = std::clamp(m_Port, 1024, 65535);
-        static constexpr const char* c_Quality[] = { "Low (slow connections)", "Normal", "High (fast connections, LAN)" };
+        static constexpr const char* c_Quality[] = { "Low (slow connections)", "Normal", "High (fast connections)", "Most (LAN, split-screen)" };
         ImGui::SetNextItemWidth(s_Field * 1.5f);
-        s_Changed |= ImGui::Combo("NPC sync detail", &m_SyncQuality, c_Quality, 3);
-        HelpMarker("How often NPCs, and how many NPCs' animations, go to your partner.");
+        s_Changed |= ImGui::Combo("NPC sync detail", &m_SyncQuality, c_Quality, 4);
+        HelpMarker("How often NPCs, and how many NPCs' animations, go to your partner. Split-screen always uses the most.");
         s_Changed |= ImGui::Checkbox("Streamer mode (hide join codes and IP addresses)", &m_Streamer);
         s_Changed |= ImGui::Checkbox("Copy my join code to the clipboard when it arrives", &m_AutoCopyCode);
     }

@@ -146,17 +146,23 @@ struct SessionConfig {
     // ownerHostTakeRange. "Whoever is nearer" (any distance) had every NPC a line between the two
     // players swept over change hands as they moved: puppets went 1, 117, 24, 163, 212 from one ten
     // seconds to the next in Paris, each change restarting an NPC's routine (seen in a live session's log).
+    //
+    // Shorter reaches to take one, a much longer one to give it back (0.15.0 sync fix 14): it was 25
+    // to claim, 36 to release, 32 for the host to take back, 15 near the client. That was from before
+    // who an NPC can see decided (sightRange), which does what the distances were for. In
+    // simulated sessions on every map 85% of all hand-overs were these distances alone, players
+    // walking past NPCs that took no notice of them; with these values there are 58% fewer.
     float ownerHostKeepRange = 40.f;
-    float ownerClaimRange = 25.f;
-    float ownerReleaseRange = 36.f;
-    float ownerHostTakeRange = 32.f;
+    float ownerClaimRange = 8.f;
+    float ownerReleaseRange = 120.f;
+    float ownerHostTakeRange = 8.f;
     // Near the client's 47 it is the client's even within ownerHostKeepRange of the host: an NPC
     // only sees the 47 of the game that runs it, and with every NPC near both players the host's,
     // the client's 47 was never spotted (a whole Dartmoor session: 111 of 111 NPCs the host's). The
     // client runs those within ownerNearClaimRange of its 47 and ownerHysteresis nearer to it, and
     // keeps them while within ownerNearKeepRange and still half that margin nearer.
-    float ownerNearClaimRange = 15.f;
-    float ownerNearKeepRange = 21.f;
+    float ownerNearClaimRange = 6.f;
+    float ownerNearKeepRange = 24.f;
     // Who an NPC can see decides who runs it, whatever the distances: an NPC only reacts to the 47
     // of the game that runs it, so one run by the other game that has our 47 in front of it (within
     // sightRange, inside sightCone degrees either side of where it faces, or within sightNear in any
@@ -176,6 +182,12 @@ struct SessionConfig {
     //  - an NPC that changes hands keeps the alert it had in the other game for alertCarry seconds
     //    (it was reset to calm at once).
     float sightRangeCalm = 12.f;
+    // Host: an NPC the client's game took over because it could see the client's 47 stays the
+    // client's this long after it last saw them (unless our 47 is on it, or it can see ours, or
+    // the client is past ownerReleaseRange): it glanced away and back, and each glance handed it
+    // over and back, every hand-over waking an AI with old orders (Bangkok: 539 hand-overs in 13
+    // minutes, 282 of them by sight; one NPC 21 times). 0.15.0 sync fix 13.
+    double sightStick = 30.0;
     bool sightTuned = true;
     double alertCarry = 8.0;
     float sightCone = 70.f;
@@ -188,12 +200,23 @@ struct SessionConfig {
     // session's 64 puppets for being 4 to 5 m off, though the pose pins draw a puppet where the
     // partner has it whatever its body does; let go for good after 20 s, 70 times (seen in live sessions).
     float unfollowDrift = 10.f;
+    // Let such a puppet go at all (0.15.0 sync fix 13: no, by default). Its body is walking out the
+    // orders it had when it became a puppet, and the game moves it there whatever we place: once
+    // those are done it stands where it is put again (the "came back" above). Let go, its own AI
+    // gave it new orders, so it never came back: Bangkok, Ken Morgan was let go six times in ten
+    // minutes, 20-60 m from where the host had him, for the rest of the mission. Kept a puppet,
+    // its skeleton is drawn where the partner has it meanwhile (PoseHook pins).
+    bool letGoDrifters = false;
     // ...but not in its first seconds as a puppet: just handed over, it is still where the other
     // game's AI left it, a few metres from where the partner has it, until the first placings take
     // (Dartmoor: one let go 0.55 s after a hand-over, 12.5 m off, and 20-31 m apart for 20 s).
     double unfollowGrace = 2.5;
     // Client: a calm claim (sick, curious) the host doesn't take up holds the NPC here this long.
     double calmClaimGrace = 2.0;
+    // ... and any other claim (it spotted our 47, a fight) this long, then only while the NPC is
+    // still alert here: kept for the claim's whole 40 s, both games ran one that had calmed down
+    // or that the host's 47 had drawn off (found by the map simulation, 0.15.0 sync fix 14).
+    double hotClaimGrace = 5.0;
     // A death is told once the NPC has read as dead this long (a knock-out reads as dead at first,
     // until the game's Pacify event comes: told as a death, the partner's game killed it), or
     // deathConfirmDown for one already known knocked out or dead at first sight. It is a game's to
@@ -251,6 +274,14 @@ struct SessionConfig {
     double interpolationMax = 0.35;
     float npcFarRange = 60.f;        // owned NPCs farther than this from the partner are sent at a quarter of the rate
     size_t npcPoseFullRate = 8;      // at most this many poses at the full rate
+    int npcPoseFullBudget = 5;       // whole poses a round (the rest wait for the next)
+    float npcMoveThreshold = 0.05f;  // an NPC that moved less than this isn't sent again yet
+    // One that becomes a puppet goes to where the partner has it over this long, not in one frame:
+    // the two games' copies are 0.3 m to a few metres apart at that moment (the playback delay, and
+    // what its AI did here meanwhile), and every hand-over showed as a small jump. Further apart
+    // than handOverBlendMax it is put there at once. 0.15.0 sync fix 15.
+    double handOverBlend = 0.4;
+    float handOverBlendMax = 4.f;
     // Waiting this long, at most, for a partner whose game said it is loading.
     double busyGraceMax = 180.0;
 
@@ -464,6 +495,7 @@ private:
         uint32_t posesOut = 0, posesIn = 0;
         uint32_t posesFullOut = 0, poseBonesOut = 0, posesWaiting = 0; // waiting: changes for a pose we hadn't got
         uint32_t unfollowing = 0; // puppets that didn't stay where they were put, given their AI back
+        uint32_t bodiesAway = 0;  // ... or kept puppets, drawn in place while their bodies walk out old orders
         uint32_t claims = 0;      // NPCs our 47 hit, taken over from the partner's game
         uint32_t sharedClaims = 0; // busy in both games: given to the one it faces (see the owner check)
         uint32_t sightClaims = 0; // NPCs that could see our 47, taken over from the partner's game
@@ -656,6 +688,7 @@ private:
         int tries = 0;
     };
     std::unordered_map<uint64_t, KillTry> m_KillApplied;
+    std::unordered_set<uint64_t> m_KillsAwaited; // host: killed by the client before they came into the mission here
     // Kills the partner's NPC there: now, or again if the last try didn't take. False once given up.
     void ApplyPartnerKill(uint64_t p_Id, bool p_AliveHere, double p_Now);
     // The same for a partner's knock-out (v4): retried soon while it stays standing here.
@@ -706,7 +739,12 @@ private:
     std::unordered_map<uint64_t, uint8_t> m_NpcOwner; // both: who runs each NPC (absent: the host)
     struct Puppet {
         // NPCs are sent only while they move (and every 2 s): a longer gap means it stood still.
-        Puppet() { xf.SetHoldGap(0.6); }
+        // Poses too: a still NPC's go out every half second, and its first move was spread back over
+        // that whole wait (it began to turn before it did in the other game).
+        Puppet() {
+            xf.SetHoldGap(0.6);
+            pose.SetHoldGap(0.4);
+        }
         SnapshotBuffer xf { 0.2 };
         PoseBuffer pose { 0.2 };
         Pose poseNow;               // the stream's latest whole pose (changes laid over the last full one)
@@ -718,14 +756,27 @@ private:
         bool hasPlaced = false;
         int offPlace = 0;           // drift checks in a row it was far from where we put it
         bool posed = false;
+        Transform from;             // where it stood here when it became a puppet (see handOverBlend)
+        double fromAt = -1.0;
     };
     std::unordered_map<uint64_t, double> m_OwnerChangedAt; // host: when each NPC last changed hands
+    bool m_ReconcileDue = false; // positions of an NPC that isn't a puppet yet have come
     double m_TickNow = 0.0;                                 // the time of the tick under way
     std::unordered_map<uint64_t, Puppet> m_Puppets;   // NPCs the partner runs, as they stream them
     std::unordered_set<uint64_t> m_Puppeted;          // NPCs the world has as puppets now
     // Puppets that don't stay where they're put (the game moves them itself: a scripted walk, a
     // ladder, a vehicle): their own AI runs until then, so at least their legs match their path.
     std::unordered_map<uint64_t, double> m_UnfollowingUntil;
+    // Puppets whose bodies don't follow their placings (see letGoDrifters): since when, how far.
+    struct BodyAway {
+        double since = 0.0;
+        float drift = 0.f;
+        int backChecks = 0;
+    };
+    std::unordered_map<uint64_t, BodyAway> m_BodyAway;
+    Vec3 DrawnAt(const NpcState& p_Npc) const; // where it is drawn: its body, or a puppet's placing while its body is away
+    // Host: until when an NPC the client saw stays the client's (see sightStick).
+    std::unordered_map<uint64_t, double> m_ClientSightKeep;
     std::unordered_map<uint64_t, int> m_UnfollowCount; // times each was let go (the next time doubles)
     std::unordered_map<uint64_t, double> m_ClaimYieldedUntil; // host: left to the client's game, our claims wait
     std::unordered_map<uint64_t, double> m_PuppetedAt; // when each became a puppet here (see unfollowGrace)
@@ -765,8 +816,10 @@ private:
         return s_It != m_ClaimedUntil.end() && m_LastTick < s_It->second;
     }
     bool InContact(uint64_t p_Id) const { return p_Id != 0 && ((p_Id == m_ContactId && m_LastTick < m_ContactUntil) || Claimed(p_Id)); }
-    bool HoldsHere(uint64_t p_Id) const;
+    bool HoldsHere(uint64_t p_Id);
     std::string Who(uint64_t p_Id) const; // "0123456789abcdef (Tamara Vidal)": its id and, if known, its name
+    std::unordered_map<uint64_t, int> m_TargetDiffers;     // the partner's targets that aren't ours: checks running
+    std::unordered_map<uint64_t, double> m_HotClaimSince;  // client: the other claims, since when
     std::unordered_map<uint64_t, double> m_CalmClaimSince; // client: calm claims (see HoldsHere), since when
     double m_NextNpcPoseSend = 0.0;
     uint32_t m_PuppetFrame = 0;

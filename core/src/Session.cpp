@@ -19,7 +19,6 @@ constexpr uint8_t c_ChasingTension = 6;
 
 // NPCs that haven't moved are still resent this often, so a lost snapshot can't leave one stale forever.
 static constexpr double c_NpcRefreshInterval = 2.0;
-static constexpr float c_NpcMoveThreshold = 0.05f;
 static constexpr float c_NpcTurnThreshold = 0.035f; // about 2 degrees
 static constexpr double c_HandshakeTimeout = 5.0;
 // A newcomer may take the place of a partner silent this long (they are likely the same player
@@ -208,6 +207,7 @@ void Session::ResetSceneState() {
     m_ClientNpcAlive.clear();
     m_KillRequested.clear();
     m_KillApplied.clear();
+    m_KillsAwaited.clear();
     m_KoApplied.clear();
     m_CheckDownSeen.clear();
     m_CheckRounds.clear();
@@ -314,10 +314,15 @@ void Session::ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds, const char
     if (m_Role == SessionRole::Client) {
         const bool s_Calm = p_Why && (std::strstr(p_Why, "sick") || std::strstr(p_Why, "Sick") || std::strstr(p_Why, "Curious"));
 
-        if (!s_Calm)
-            m_CalmClaimSince.erase(p_Id);
-        else if (!Claimed(p_Id))
+        if (!s_Calm) {
+            // One that turns hot, or a new one: from now. One kept going: since it began.
+            if (m_CalmClaimSince.erase(p_Id) || !Claimed(p_Id) || !m_HotClaimSince.count(p_Id))
+                m_HotClaimSince[p_Id] = p_Now;
+        }
+        else if (!Claimed(p_Id)) {
             m_CalmClaimSince[p_Id] = p_Now;
+            m_HotClaimSince.erase(p_Id);
+        }
     }
 
     const bool s_New = !Claimed(p_Id);
@@ -357,6 +362,7 @@ void Session::ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds, const char
     std::erase_if(m_ClaimYieldedUntil, [&](const auto& p_Yield) { return p_Yield.second < p_Now - 10.0; });
     std::erase_if(m_ClaimToldUntil, [&](const auto& p_Claim) { return p_Claim.second < p_Now - 10.0; });
     std::erase_if(m_CalmClaimSince, [&](const auto& p_Calm) { return !Claimed(p_Calm.first); });
+    std::erase_if(m_HotClaimSince, [&](const auto& p_Hot) { return !Claimed(p_Hot.first); });
 }
 
 void Session::SendChat(const std::string& p_Text, bool p_Quick) {
@@ -1160,6 +1166,13 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 if (OwnerOf(s_Npc.id) != MyOwner()) {
                     auto& s_Puppet = m_Puppets[s_Npc.id];
                     s_Puppet.xf.Push(p_Now, s_Snapshot.timeMs, s_Npc.xf);
+
+                    // Its first position (just handed over, or back after a gap): a puppet from this
+                    // frame on. It waited for the next owner check, up to half a second with both
+                    // games running it (0.15.0 sync fix 15).
+                    if (p_Now - s_Puppet.lastData >= m_Config.puppetDataTimeout)
+                        m_ReconcileDue = true;
+
                     s_Puppet.lastData = p_Now;
                 }
             }
@@ -1329,12 +1342,29 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             // kills again first thing, see RetellOwnDowns.)
             bool s_AliveHere = false;
 
+            bool s_Known = true;
+
             if (const auto s_It = m_HostNpcAlive.find(s_Request.id); s_It != m_HostNpcAlive.end())
                 s_AliveHere = s_It->second;
-            else
+            else {
+                s_Known = false;
+
                 for (const auto& s_Npc : Npcs())
-                    if (s_Npc.id == s_Request.id)
+                    if (s_Npc.id == s_Request.id) {
+                        s_Known = true;
                         s_AliveHere = s_Npc.Alive();
+                    }
+            }
+
+            // Not in the mission here yet (NPCs come in at their own moment in each game): killed as
+            // soon as it does. Dropped before, it then walked into the host's mission alive and well,
+            // and a target would have left a mission only the client could finish (found by the map
+            // simulation: 3 of 4196 sessions, 0.15.0 sync fix 14).
+            if (!s_Known) {
+                m_KillsAwaited.insert(s_Request.id);
+                Log(LogLevel::Info, "npc", "client killed %s, which isn't in the mission here yet: killed here once it comes in", Who(s_Request.id).c_str());
+                break;
+            }
 
             if (s_AliveHere) {
                 Log(LogLevel::Debug, "npc", "client killed %016llx: killed here too", static_cast<unsigned long long>(s_Request.id));
@@ -1379,6 +1409,9 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             // takedown), unless our own 47 is on it too.
             // By sight only (see sightRange): kept apart, as the host's own sight may win.
             if (m_Role == SessionRole::Host && Decode(p_Msg.payload, s_Claim) && s_Claim.epoch == m_Epoch && IsSynced()) {
+                if (s_Claim.bySight)
+                    m_ClientSightKeep[s_Claim.id] = m_LastTick + s_Claim.tenths / 10.0 + m_Config.sightStick;
+
                 double& s_Until = (s_Claim.bySight ? m_ClientSeenUntil : m_ClientChasedUntil)[s_Claim.id];
                 const bool s_New = s_Until <= p_Now;
                 s_Until = std::max(s_Until, p_Now + std::clamp(s_Claim.tenths / 10.0, 0.5, 120.0));
@@ -1395,8 +1428,10 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::MissionEvent: {
             MsgMissionEvent s_Event;
 
-            // A big explosion is a burst of kills: 60 at once, then 15 a second.
-            if (Decode(p_Msg.payload, s_Event) && Admit(m_EventGate, p_Now, 15.0, 60.0))
+            // A big explosion is a burst of kills. 240 at once, then 40 a second (it was 60 and 15, and
+            // switches, dropped items and taken clothes come this way too: one over the limit was gone
+            // for good, 0.15.0 sync fix 15).
+            if (Decode(p_Msg.payload, s_Event) && Admit(m_EventGate, p_Now, 40.0, 240.0))
                 m_World.OnPeerMissionEvent(s_Event.name, s_Event.json);
 
             break;
@@ -2006,8 +2041,9 @@ void Session::UpdateNpcsHost(double p_Now) {
             s_It->second = true;
             m_DeadSince.erase(s_Npc.id);
 
-            // The client killed it and our game didn't take that yet: again.
-            if (m_KillApplied.count(s_Npc.id))
+            // The client killed it and our game didn't take that yet: again. Or before it was in the
+            // mission here: now.
+            if (m_KillsAwaited.erase(s_Npc.id) || m_KillApplied.count(s_Npc.id))
                 ApplyPartnerKill(s_Npc.id, true, p_Now);
         }
         else if (s_It->second) {
@@ -2168,9 +2204,17 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
         m_NpcOwner[s_Change.id] = s_Change.owner;
         m_OwnerChangedAt[s_Change.id] = m_TickNow;
 
-        // Ours now: what the partner streamed is stale.
-        if (s_Change.owner == MyOwner())
+        // Ours now: what the partner streamed is stale. And what we last sent of it (before it was
+        // theirs) says nothing of what they have: it goes out at once. Taken for sent, one standing
+        // still waited up to 2 s for its next refresh, with both games running it meanwhile.
+        if (s_Change.owner == MyOwner()) {
             m_Puppets.erase(s_Change.id);
+
+            if (s_WasTheirs) {
+                m_NpcSent.erase(s_Change.id);
+                m_PoseSent.erase(s_Change.id);
+            }
+        }
 
         // Come to us alert in the partner's game: it stays that alert here a while (its alert
         // stops coming from them now that their AI doesn't run it; it went calm here at once).
@@ -2227,7 +2271,7 @@ std::string Session::Who(uint64_t p_Id) const {
     return s_Name.empty() ? std::string(s_Id) : std::string(s_Id) + " (" + s_Name + ")";
 }
 
-bool Session::HoldsHere(uint64_t p_Id) const {
+bool Session::HoldsHere(uint64_t p_Id) {
     if (!InContact(p_Id))
         return false;
 
@@ -2235,7 +2279,18 @@ bool Session::HoldsHere(uint64_t p_Id) const {
         return true;
 
     const auto s_It = m_CalmClaimSince.find(p_Id);
-    return s_It == m_CalmClaimSince.end() || m_LastTick - s_It->second < m_Config.calmClaimGrace;
+
+    if (s_It != m_CalmClaimSince.end())
+        return m_LastTick - s_It->second < m_Config.calmClaimGrace;
+
+    if (const auto s_Hot = m_HotClaimSince.find(p_Id); s_Hot != m_HotClaimSince.end() && m_LastTick - s_Hot->second < m_Config.hotClaimGrace)
+        return true;
+
+    // The host kept it (or took it): ours only while it is still alert in our game, never made a
+    // puppet in the middle of a fight or an arrest.
+    const auto& s_Npcs = Npcs();
+    const auto s_Npc = std::find_if(s_Npcs.begin(), s_Npcs.end(), [&](const NpcState& n) { return n.id == p_Id; });
+    return s_Npc != s_Npcs.end() && s_Npc->tension >= m_Config.ownerBusyTension;
 }
 
 void Session::ReconcilePuppets() {
@@ -2263,11 +2318,19 @@ void Session::ReconcilePuppets() {
             m_Puppeted.erase(s_Npc.id);
             m_World.ClearNpcPose(s_Npc.id);
             m_Puppets.erase(s_Npc.id);
+
+            if (m_BodyAway.erase(s_Npc.id))
+                Log(LogLevel::Debug, "npc", "%s: its body was still off where it was put; its own AI takes it on from there", Who(s_Npc.id).c_str());
         }
 
         if (s_Want) {
             Log(LogLevel::Debug, "npc", "%s is a puppet of the partner's game now", Who(s_Npc.id).c_str());
             m_PuppetedAt[s_Npc.id] = m_TickNow;
+
+            if (auto& s_Puppet = m_Puppets[s_Npc.id]; true) {
+                s_Puppet.from = s_Npc.xf;
+                s_Puppet.fromAt = m_TickNow;
+            }
         }
 
         m_World.SetNpcPuppet(s_Npc.id, s_Want);
@@ -2284,6 +2347,9 @@ void Session::ReleasePuppets() {
     m_Puppets.clear();
     m_UnfollowingUntil.clear();
     m_UnfollowCount.clear();
+    m_BodyAway.clear();
+    m_TargetDiffers.clear();
+    m_ClientSightKeep.clear();
     m_PuppetedAt.clear();
     m_NpcOwner.clear();
     m_OwnerChangedAt.clear();
@@ -2297,6 +2363,7 @@ void Session::ReleasePuppets() {
     m_ClaimedUntil.clear();
     m_ClaimYieldedUntil.clear();
     m_CalmClaimSince.clear();
+    m_HotClaimSince.clear();
     m_ClaimToldUntil.clear();
     m_ContactId = 0;
     m_ContactUntil = -1.0;
@@ -2351,6 +2418,12 @@ void Session::UpdateSight(double p_Now) {
 
     for (const auto& s_Npc : Npcs()) {
         if (!s_Npc.Alive() || KnockedOut(s_Npc))
+            continue;
+
+        // A puppet whose body is off walking out old orders (see letGoDrifters): it is seen, and
+        // would see, where it is drawn, not where its body is; and handed to us it would walk on
+        // from its body, out of nowhere. Not until its body stands where it is put again.
+        if (m_BodyAway.count(s_Npc.id))
             continue;
 
         const Vec3 s_To = s_Local.pos - s_Npc.xf.pos;
@@ -2417,6 +2490,7 @@ void Session::UpdateSight(double p_Now) {
     m_SawUsLast = std::move(s_SawUs);
     std::erase_if(m_SeesUsUntil, [&](const auto& p_Seen) { return p_Seen.second < p_Now - 5.0; });
     std::erase_if(m_ClientSeenUntil, [&](const auto& p_Seen) { return p_Seen.second < p_Now - 5.0; });
+    std::erase_if(m_ClientSightKeep, [&](const auto& p_Keep) { return p_Keep.second < p_Now; });
 }
 
 void Session::UpdateSharedNpcs(double p_Now) {
@@ -2424,6 +2498,11 @@ void Session::UpdateSharedNpcs(double p_Now) {
         return;
 
     UpdateSight(p_Now);
+
+    if (m_ReconcileDue) {
+        m_ReconcileDue = false;
+        ReconcilePuppets();
+    }
 
     // Host: who runs what. An NPC goes to the client once the client is clearly nearer (some
     // slack, so NPCs don't flip back and forth) and comes back once it is only a little nearer, so
@@ -2571,6 +2650,13 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 if (s_Holding)
                     continue;
 
+                // The client's game took it over for seeing the client's 47 a moment ago: it stays
+                // there while the client is still around (see sightStick), not back and forth with
+                // every glance away.
+                if (const auto s_Keep = m_ClientSightKeep.find(s_Npc.id);
+                    s_Owner == NpcOwner_Client && s_Keep != m_ClientSightKeep.end() && s_Keep->second > p_Now && s_ToClient <= m_Config.ownerReleaseRange)
+                    continue;
+
                 // The host leads (see ownerHostKeepRange): the client only runs what is near its own
                 // 47 and away from the host's, and nearer the client by a margin.
                 const bool s_HostKeeps = s_ToHost <= m_Config.ownerHostKeepRange;
@@ -2670,7 +2756,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
             auto s_Sent = m_NpcSent.find(s_Npc.id);
             const bool s_RefreshDue = s_Sent == m_NpcSent.end() || p_Now - s_Sent->second.time >= c_NpcRefreshInterval;
 
-            if (!s_RefreshDue && Distance(s_Sent->second.xf.pos, s_Npc.xf.pos) < c_NpcMoveThreshold &&
+            if (!s_RefreshDue && Distance(s_Sent->second.xf.pos, s_Npc.xf.pos) < m_Config.npcMoveThreshold &&
                 AngleBetween(s_Sent->second.xf.rot, s_Npc.xf.rot) < c_NpcTurnThreshold)
                 continue;
 
@@ -2696,7 +2782,8 @@ void Session::UpdateSharedNpcs(double p_Now) {
     // every couple of seconds). One a little past the edge stays in a while, so an NPC there
     // doesn't flick between its pose and its own legs.
     if (p_Now >= m_NextNpcPoseSend && m_HaveRemoteAvatar) {
-        m_NextNpcPoseSend = p_Now + m_Config.npcPoseInterval * RateScale();
+        // (From when it was due, as the positions: counted from this frame, every round came a frame late.)
+        m_NextNpcPoseSend = std::max(m_NextNpcPoseSend + m_Config.npcPoseInterval * RateScale(), p_Now);
         ++m_PoseRound;
         std::vector<std::pair<float, uint64_t>> s_Near;
         const std::unordered_set<uint64_t> s_Before(m_PoseIds.begin(), m_PoseIds.end());
@@ -2726,7 +2813,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
         m_World.WatchNpcPoses(m_PoseIds);
         m_NpcPoseSend.epoch = m_Epoch;
         m_NpcPoseSend.timeMs = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
-        int s_FullBudget = m_Congested ? 2 : 5;
+        int s_FullBudget = m_Congested ? 2 : m_Config.npcPoseFullBudget;
 
         for (size_t i = 0; i < s_Near.size(); ++i) {
             const auto [s_D, s_Id] = s_Near[i];
@@ -2840,6 +2927,18 @@ void Session::UpdatePuppets(double p_Now) {
         // Every frame within sight: a puppet's legs keep its last orders, so left alone for a frame
         // it walked off its path and was put back the next (placed every other frame, far ones
         // shook). Only those far beyond sight every other frame.
+        // Just handed over: there over a moment (see handOverBlend).
+        if (s_Puppet.fromAt >= 0.0) {
+            const double s_K = m_Config.handOverBlend > 0.0 ? (p_Now - s_Puppet.fromAt) / m_Config.handOverBlend : 1.0;
+
+            if (s_K >= 1.0 || Distance(s_Puppet.from.pos, s_Xf.pos) > m_Config.handOverBlendMax)
+                s_Puppet.fromAt = -1.0;
+            else {
+                const float k = static_cast<float>(std::max(0.0, s_K));
+                s_Xf = Lerp(s_Puppet.from, s_Xf, k * k * (3.f - 2.f * k));
+            }
+        }
+
         const bool s_Near = !s_HaveLocal || Distance(s_Local.pos, s_Xf.pos) < m_Config.puppetNearRange;
 
         if (s_Near || (m_PuppetFrame + static_cast<uint32_t>(s_Id)) % 2 == 0) {
@@ -2894,9 +2993,10 @@ void Session::SendNpcCheck(double p_Now) {
             const auto& s_Npc = s_Npcs[j];
             NpcCheckEntry s_Entry;
             s_Entry.id = s_Npc.id;
-            s_Entry.pos = s_Npc.xf.pos;
+            s_Entry.pos = DrawnAt(s_Npc);
             s_Entry.flags = static_cast<uint8_t>((s_Npc.Alive() ? NpcCheck_Alive : 0) | (KnockedOut(s_Npc) ? NpcCheck_Pacified : 0) |
-                (OwnerOf(s_Npc.id) == MyOwner() ? NpcCheck_SenderRuns : 0) | (m_Puppeted.count(s_Npc.id) ? NpcCheck_Puppet : 0));
+                (OwnerOf(s_Npc.id) == MyOwner() ? NpcCheck_SenderRuns : 0) | (m_Puppeted.count(s_Npc.id) ? NpcCheck_Puppet : 0) |
+                (m_BodyAway.count(s_Npc.id) ? NpcCheck_BodyAway : 0) | (m_World.IsTarget(s_Npc.id) ? NpcCheck_Target : 0));
             s_Msg.npcs.push_back(s_Entry);
         }
 
@@ -2999,7 +3099,7 @@ void Session::FinishNpcCheck(double p_Now) {
         }
 
         ++r.compared;
-        const float s_D = Distance(s_Mine.xf.pos, s_Theirs.pos);
+        const float s_D = Distance(DrawnAt(s_Mine), s_Theirs.pos);
 
         if (s_D < 1.f) {
             ++r.same;
@@ -3018,11 +3118,12 @@ void Session::FinishNpcCheck(double p_Now) {
             s_Why = "a body";
         else if (s_Theirs.flags & NpcCheck_SenderRuns)
             s_Why = std::string("partner runs it; here ") +
-                (m_Puppeted.count(s_Theirs.id) ? "a puppet" : Unfollowing(s_Theirs.id) ? "let go: it didn't stay where it was put, our AI runs it a while" :
+                (m_BodyAway.count(s_Theirs.id) ? "a puppet, its body off its placings (drawn where put)" : m_Puppeted.count(s_Theirs.id) ? "a puppet" : Unfollowing(s_Theirs.id) ? "let go: it didn't stay where it was put, our AI runs it a while" :
                 Streaming(s_Theirs.id) ? "positions arriving, not a puppet yet" :
                                                     InContact(s_Theirs.id) ? "our 47 is on it" : "no positions, our AI runs it");
         else
-            s_Why = std::string("we run it; there ") + ((s_Theirs.flags & NpcCheck_Puppet) ? "a puppet" : "not a puppet, their AI runs it");
+            s_Why = std::string("we run it; there ") + ((s_Theirs.flags & NpcCheck_BodyAway) ? "a puppet, its body off its placings (drawn where put)" :
+                (s_Theirs.flags & NpcCheck_Puppet) ? "a puppet" : "not a puppet, their AI runs it");
 
         s_Worst.push_back({ s_D, s_Theirs.id, s_Why });
     }
@@ -3051,7 +3152,7 @@ void Session::FinishNpcCheck(double p_Now) {
         for (const auto& s_Entry : m_CheckIn.npcs) {
             s_Theirs[s_Entry.id] = &s_Entry;
 
-            if (m_World.IsTarget(s_Entry.id))
+            if (m_World.IsTarget(s_Entry.id) || (s_Entry.flags & NpcCheck_Target))
                 s_Ids.push_back(s_Entry.id);
         }
 
@@ -3066,7 +3167,8 @@ void Session::FinishNpcCheck(double p_Now) {
             const auto s_There = s_Theirs.find(s_Id);
             const bool s_Here = s_Mine != s_Ours.end(), s_ThereToo = s_There != s_Theirs.end();
             const bool s_Runs = OwnerOf(s_Id) == MyOwner();
-            const char* s_Role = !s_Here ? "" : s_Runs ? "we run it" : m_Puppeted.count(s_Id) ? "here a puppet" :
+            const char* s_Role = !s_Here ? "" : s_Runs ? "we run it" : m_BodyAway.count(s_Id) ? "here a puppet, its body off its placings (drawn where put)" :
+                m_Puppeted.count(s_Id) ? "here a puppet" :
                 Unfollowing(s_Id) ? "here let go: it didn't stay where it was put, our AI runs it a while" :
                 HoldsHere(s_Id) ? "here our 47 is on it" : "here our AI runs it";
             std::string s_Where;
@@ -3080,7 +3182,7 @@ void Session::FinishNpcCheck(double p_Now) {
             } else {
                 const bool s_TheirsUp = (s_There->second->flags & NpcCheck_Alive) && !(s_There->second->flags & NpcCheck_Pacified);
                 const bool s_MineUp = s_Mine->second->Alive() && !KnockedOut(*s_Mine->second);
-                const float s_D = Distance(s_Mine->second->xf.pos, s_There->second->pos);
+                const float s_D = Distance(DrawnAt(*s_Mine->second), s_There->second->pos);
                 char s_Buf[64];
 
                 if (s_TheirsUp != s_MineUp)
@@ -3091,6 +3193,20 @@ void Session::FinishNpcCheck(double p_Now) {
                 s_Where = s_Buf;
                 s_TargetOff = s_TargetOff || s_TheirsUp != s_MineUp || s_D > 5.f;
             }
+
+            // A target in one game only: some missions choose theirs while they run (Patient Zero's
+            // infected, Freelancer's suspects), each game on its own.
+            if (s_Here && s_ThereToo && s_Mine->second->Alive() && m_World.IsTarget(s_Id) != ((s_There->second->flags & NpcCheck_Target) != 0)) {
+                s_Where += m_World.IsTarget(s_Id) ? ", a target only in our game" : ", a target only in the partner's game";
+                s_TargetOff = true;
+
+                if (!m_World.IsTarget(s_Id) && ++m_TargetDiffers[s_Id] == 3) {
+                    const std::string s_Name = m_World.NpcName(s_Id);
+                    m_World.Notify((s_Name.empty() ? std::string("Someone") : s_Name) + " is a target in your partner's game but not in yours: this mission chose different targets.");
+                }
+            }
+            else
+                m_TargetDiffers.erase(s_Id);
 
             r.targets += (r.targets.empty() ? "" : "; ") + Who(s_Id) + ": " + s_Where + (*s_Role ? std::string(", ") + s_Role : "");
         }
@@ -3157,6 +3273,32 @@ void Session::MeasurePuppetDrift() {
         // placed every frame, then came back): the game moves it itself. Its own AI runs a while.
         s_It->second.offPlace = s_Drift > m_Config.unfollowDrift ? s_It->second.offPlace + 1 : 0;
 
+        // Kept a puppet (see letGoDrifters): told once when its body goes off, and when it is back.
+        if (!m_Config.letGoDrifters) {
+            if (const auto s_Away = m_BodyAway.find(s_Npc.id); s_Away != m_BodyAway.end()) {
+                s_Away->second.drift = s_Drift;
+                s_Away->second.backChecks = s_Drift < 1.f ? s_Away->second.backChecks + 1 : 0;
+
+                if (s_Away->second.backChecks >= 3) {
+                    Log(LogLevel::Info, "npc", "%s: its body stands where it is put again (it was off for %.0f s)", Who(s_Npc.id).c_str(),
+                        m_TickNow - s_Away->second.since);
+                    m_BodyAway.erase(s_Away);
+                }
+            }
+            else if (s_It->second.offPlace >= 3) {
+                m_BodyAway[s_Npc.id] = { m_TickNow, s_Drift, 0 };
+                ++m_LogCount.bodiesAway;
+                Log(LogLevel::Info, "npc",
+                    "%s: its body doesn't follow its placings (%.1f m off, walking out the orders it had): kept a puppet, drawn where the partner has it",
+                    Who(s_Npc.id).c_str(), s_Drift);
+            }
+
+            if (s_It->second.offPlace >= 3)
+                s_It->second.offPlace = 0;
+
+            continue;
+        }
+
         if (s_It->second.offPlace >= 3) {
             const int s_Times = m_UnfollowCount[s_Npc.id]++;
             const double s_For = std::min(m_Config.unfollowTimeMax, m_Config.unfollowTime * static_cast<double>(1u << std::min(s_Times, 8)));
@@ -3167,6 +3309,14 @@ void Session::MeasurePuppetDrift() {
                 Who(s_Npc.id).c_str(), s_Drift, s_For);
         }
     }
+}
+
+Vec3 Session::DrawnAt(const NpcState& p_Npc) const {
+    if (m_BodyAway.count(p_Npc.id))
+        if (const auto s_It = m_Puppets.find(p_Npc.id); s_It != m_Puppets.end() && s_It->second.hasPlaced)
+            return s_It->second.placed.pos;
+
+    return p_Npc.xf.pos;
 }
 
 bool Session::Unfollowing(uint64_t p_Id) const {
@@ -3239,7 +3389,8 @@ void Session::LogStats(double p_Now) {
         " | npcs %zu listed, %zu ours, %zu puppets, %zu theirs without data"
         " | sent %.1f snapshots/s (%.0f npcs/s), %.1f poses/s (%.1f whole, %.0f bones each), %zu posed"
         " | got %.1f snapshots/s (%.0f npcs/s), %.1f poses/s, %u waiting for a whole one, %zu puppets posed"
-        " | %u changed hands, puppets +%u -%u (%u for no data, %u didn't stay put, %u hit by our 47), %u by who they see, %u busy in both games | puppet drift avg %.2f m, max %.2f m"
+        " | %u changed hands, puppets +%u -%u (%u for no data, %u didn't stay put, %u hit by our 47), %u by who they see, %u busy in both games,"
+        " %zu kept with the client after it saw them | %u bodies off their placings (%zu now), puppet drift avg %.2f m, max %.2f m"
         " | playback delay npcs %.0f ms, partner %.0f ms",
         IsSynced() ? "together" : "connected, not together", s_Stats.rttMs, m_MinRtt < 1e8 ? m_MinRtt : 0.0, s_Stats.pingMs, s_Stats.lossPercent,
         s_Stats.jitterMs, s_OutKbps, s_InKbps, s_Stats.reliablePending, static_cast<unsigned long long>(s_Stats.unreliableDeferred),
@@ -3250,7 +3401,7 @@ void Session::LogStats(double p_Now) {
         c.posesOut ? static_cast<double>(c.poseBonesOut) / c.posesOut : 0.0, m_PoseIds.size(),
         c.snapshotsIn / s_Span, c.npcsIn / s_Span, c.posesIn / s_Span, c.posesWaiting, s_Posed,
         c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.unfollowing, c.claims, c.sightClaims, c.sharedClaims,
-        c.driftCount ? c.driftSum / c.driftCount : 0.0, c.driftMax,
+        m_Role == SessionRole::Host ? m_ClientSightKeep.size() : size_t(0), c.bodiesAway, m_BodyAway.size(), c.driftCount ? c.driftSum / c.driftCount : 0.0, c.driftMax,
         s_DelayCount ? s_DelaySum / s_DelayCount * 1000.0 : 0.0, m_RemoteAvatar.Delay() * 1000.0);
 }
 

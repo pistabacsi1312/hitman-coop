@@ -1,6 +1,7 @@
 // The plugin's game-side decisions, run here without the game: what is told of bodies (dragging,
 // dumping, putting away), the stand-in's held items, the script sync's repeat filter.
 
+#include "coop/DoorTracker.h"
 #include "TestFramework.h"
 #include "coop/BodyTracker.h"
 
@@ -1076,4 +1077,104 @@ TEST(Script_InteractionThatMovedOur47IsBlocked) {
     CHECK(f.Add({ 6, 0x74ac6561, 0, 0, 1.0 }));
     f.Clear();
     CHECK(f.Add({ 5, 0x74ac6561, 0, 0, 1.0 })); // a new mission
+}
+
+// ---- 0.15.0 sync fix 15 -------------------------------------------------------------------------
+TEST(Pins15_SwitchThroughAFreezeIsStillDone) {
+    std::vector<uint64_t> s_Dropped;
+    std::vector<coop::HeldPin> s_Out;
+
+    // A lever: 0.4 s from start to end in the partner's game, but both came in one frame here.
+    coop::PostureFilter f;
+    CHECK(f.Add({ 9, c_Started, 0, 0, 30.0, 25.948 }));
+    CHECK(f.Add({ 9, 0x74ac6561, 0, 0, 30.0, 26.218 }));
+    CHECK(f.Add({ 9, c_Completed, 0, 0, 30.0, 26.313 }));
+    f.Due(30.5, s_Out, s_Dropped);
+    CHECK(s_Dropped.empty());
+    CHECK(s_Out.size() == 3);
+
+    // Sitting down: at once there, apart here.
+    s_Out.clear();
+    CHECK(f.Add({ 7, c_Started, 0, 0, 40.0, 35.0 }));
+    CHECK(f.Add({ 7, c_Completed, 0, 0, 40.12, 35.0 }));
+    f.Due(40.5, s_Out, s_Dropped);
+    CHECK(s_Out.empty());
+    CHECK(s_Dropped.size() == 1);
+
+    // From a partner with an older version (no time told): by when they came.
+    CHECK(f.Add({ 5, c_Started, 0, 0, 50.0 }));
+    CHECK(f.Add({ 5, c_Completed, 0, 0, 50.0 }));
+    f.Due(50.5, s_Out, s_Dropped);
+    CHECK(s_Dropped.size() == 2);
+}
+
+TEST(Pins15_TimeSetOffIsKept) {
+    coop::PinFilter f;
+    bool s_Note = false;
+    CHECK(f.Fired({ 9, c_Started, 0, 0 }, 123456, true, true, true, 0.5f, s_Note) == coop::PinVerdict::Candidate);
+    std::vector<coop::PinFire> s_Out;
+    f.Due(130000, s_Out);
+    CHECK(s_Out.size() == 1 && s_Out[0].at == 123456);
+}
+
+TEST(Doors15_NpcsDoorIsToldAndNotEchoed) {
+    using namespace coop;
+    DoorState a, b; // a: the game that runs the NPC; b: where it is a puppet
+    CHECK(!DoorNews(a, false, 0.0));
+    CHECK(!DoorNews(b, false, 0.0));
+
+    // Opened by the NPC: told, and done there.
+    CHECK(DoorNews(a, true, 1.0));
+    CHECK(WhoseDoor(a, true, false, true, false) == DoorTold::OurNpc);
+    CHECK(PeerDoor(b, true, true, false, 1.0));
+
+    // The door there needs a moment: that isn't somebody closing it.
+    CHECK(!DoorNews(b, false, 1.1));
+    CHECK(!DoorNews(b, false, 1.4));
+    CHECK(!DoorNews(b, true, 1.5));
+    CHECK(!DoorNews(b, true, 9.0));
+
+    // Falls shut after the NPC has walked on: told too, once.
+    CHECK(DoorNews(a, false, 5.0));
+    CHECK(WhoseDoor(a, false, false, false, false) == DoorTold::OurNpc);
+    CHECK(!DoorNews(a, false, 5.1));
+    CHECK(PeerDoor(b, false, true, true, 5.0));
+    CHECK(!DoorNews(b, false, 5.2));
+
+    // And both know it was used, for a partner who comes back.
+    CHECK(a.changed && b.changed);
+}
+
+TEST(Doors15_OnlyOursAreTold) {
+    using namespace coop;
+    DoorState d;
+    DoorNews(d, false, 0.0);
+    CHECK(DoorNews(d, true, 1.0));
+    CHECK(WhoseDoor(d, true, false, false, true) == DoorTold::No); // by a puppet
+    CHECK(DoorNews(d, false, 2.0));
+    CHECK(WhoseDoor(d, false, false, false, false) == DoorTold::No); // by nobody near
+    CHECK(!d.changed);
+    CHECK(DoorNews(d, true, 3.0));
+    CHECK(WhoseDoor(d, true, true, false, false) == DoorTold::Ours);
+    CHECK(d.changed);
+
+    // Refused here (locked): taken as it is, the partner's isn't shut for it.
+    DoorState e;
+    DoorNews(e, false, 0.0);
+    CHECK(PeerDoor(e, true, true, false, 1.0));
+    CHECK(!DoorNews(e, false, 1.5));
+    CHECK(!DoorNews(e, false, 2.6));
+    CHECK(!DoorNews(e, false, 3.0));
+    CHECK(!e.changed);
+
+    // Our 47 closes it again after it opened: told.
+    DoorState g;
+    DoorNews(g, false, 0.0);
+    CHECK(PeerDoor(g, true, true, false, 1.0));
+    CHECK(!DoorNews(g, true, 1.2));
+    CHECK(DoorNews(g, false, 1.4));
+    CHECK(WhoseDoor(g, false, true, false, false) == DoorTold::Ours);
+
+    // Already so: nothing to do.
+    CHECK(!PeerDoor(g, false, true, false, 2.0));
 }

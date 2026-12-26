@@ -1,7 +1,10 @@
 #include "SdkWorld.h"
 
+#include "coop/ObjectiveItems.h"
+
 #include "CrashGuards.h"
 #include "BlackBox.h"
+#include "ScriptDice.h"
 #include "WorldScript.h"
 #include "Log.h"
 #include "GamePause.h"
@@ -204,6 +207,7 @@ void SdkWorld::OnSceneCleared() {
     m_StandInItemsOff = false;
     m_StandInTickets.clear();
     WorldScript::Clear();
+    ScriptDice::Clear();
     m_ScriptRefs.clear();
     m_NpcPins.clear();
     m_NoiseSpots.clear();
@@ -293,6 +297,13 @@ void SdkWorld::OnSceneCleared() {
     m_NpcsById.clear();
     m_NpcNames.clear();
     m_TargetIds.clear();
+    m_ActorKeys.clear();
+    m_Strays.clear();
+    m_PlaceUndone.clear();
+    m_PosedAnimators.clear();
+    m_GlowBricks = 0;
+    m_GlowTries = 0;
+    m_GlowScans = 0;
     // m_Scene and m_SceneLoading stay: the next scene's LoadScene may already have run.
 }
 
@@ -703,8 +714,20 @@ void SdkWorld::UpdatePartnerGlow(bool p_Show) {
     }
 
     // The game's own Instinct colours: the allies type made the partner colour, once per scene (and
-    // again now and then: a scene part streamed in may bring its own settings).
-    if (m_InScene && m_Now - m_GlowColouredAt > (m_GlowColoured ? 20.0 : 3.0)) {
+    // again when a part of the scene has streamed in: it may bring its own settings).
+    // Only when there is something new to look at: it walks every entity of the mission, 0.15 to 0.2 s
+    // with the game standing still. It was done again every 20 s (every 3 s in a mission without such
+    // settings): both games froze that long each time, all session, and the NPCs' playback ran 0.1 s
+    // further behind for it (0.15.0 sync fix 15, from the perf lines: "the mod's slowest 146 ms").
+    const size_t s_Bricks = m_InScene && Globals::Hitman5Module && Globals::Hitman5Module->m_pEntitySceneContext
+        ? Globals::Hitman5Module->m_pEntitySceneContext->m_aLoadedBricks.size() : 0;
+    const bool s_NewPart = s_Bricks != m_GlowBricks && m_GlowScans < 5; // (a scene that keeps streaming: not each time)
+    const bool s_Again = !m_GlowColoured && m_GlowTries < 2 && m_Now - m_GlowColouredAt > 10.0;
+
+    if (m_InScene && (m_GlowColouredAt < 0.0 || ((s_NewPart || s_Again) && m_Now - m_GlowColouredAt > 10.0))) {
+        m_GlowTries = s_NewPart || m_GlowColouredAt < 0.0 ? 0 : m_GlowTries + 1;
+        m_GlowBricks = s_Bricks;
+        ++m_GlowScans;
         m_GlowColouredAt = m_Now;
         const int s_Count = ApplyPartnerGlowColour();
 
@@ -1022,6 +1045,10 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
 
     ZEntityRef s_Entity;
     SExternalReferences s_ExternalRefs;
+    // How long each part takes: this is where both games stood still at the start of a mission.
+    LARGE_INTEGER s_T0, s_T1, s_T2, s_T3, s_TFreq;
+    QueryPerformanceFrequency(&s_TFreq);
+    QueryPerformanceCounter(&s_T0);
 
     Functions::ZEntityManager_NewEntity->Call(
         Globals::EntityManager, s_Entity, "HitmanCoopPartner", m_PartnerTemplate, s_Scene.m_entityRef, s_ExternalRefs, -1
@@ -1059,7 +1086,9 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
     if (m_Brainless & 2)
         s_Actor->m_DomainConfig = {};
 
+    QueryPerformanceCounter(&s_T1);
     s_Actor->Activate(0);
+    QueryPerformanceCounter(&s_T2);
 
     s_Entity.SetProperty("m_eRoomBehaviour", ZSpatialEntity::ERoomBehaviour::ROOM_DYNAMIC);
 
@@ -1082,6 +1111,14 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
 
     if (m_GuardOnSpawn)
         GuardPartnerAi(true);
+
+    QueryPerformanceCounter(&s_T3);
+    {
+        const auto s_Ms = [&](const LARGE_INTEGER& a, const LARGE_INTEGER& b) { return static_cast<double>(b.QuadPart - a.QuadPart) * 1000.0 / static_cast<double>(std::max<long long>(s_TFreq.QuadPart, 1)); };
+        CoopLog::Fmt(coop::LogLevel::Info, "partner", "made in %.0f ms: %.0f its body, %.0f waking it, %.0f its helpers", s_Ms(s_T0, s_T3), s_Ms(s_T0, s_T1),
+            s_Ms(s_T1, s_T2), s_Ms(s_T2, s_T3));
+    }
+
     Logger::Info("[HitmanCoop] Spawned partner stand-in (outfit {}, partner's {}).", s_Wear.repositoryId,
         m_HasPartnerOutfit ? s_Outfit.repositoryId : std::string("not here yet"));
 
@@ -1393,7 +1430,7 @@ std::vector<int32_t> MatchBones(const std::vector<int32_t>& p_Source, const std:
 }
 
 bool ActorDown(ZActor* p_Actor) {
-    return p_Actor->IsDead() || Pacified(p_Actor);
+    return g_KilledDown.contains(p_Actor) || p_Actor->IsDead() || Pacified(p_Actor);
 }
 }
 
@@ -2107,6 +2144,17 @@ private:
 };
 }
 
+// The id both games know this actor by: its entity id, or its key when it shares that id.
+uint64_t SdkWorld::ActorId(const ZEntityRef& p_Ref) const {
+    if (!p_Ref || !p_Ref->GetType())
+        return 0;
+
+    if (const auto s_Key = m_ActorKeys.find(p_Ref.m_pObj); s_Key != m_ActorKeys.end())
+        return s_Key->second;
+
+    return p_Ref->GetType()->m_nEntityID;
+}
+
 uint64_t SdkWorld::NpcIdOf(ZActor* p_Actor) const {
     if (!p_Actor || !m_InScene || p_Actor == m_PartnerActor)
         return 0;
@@ -2117,7 +2165,7 @@ uint64_t SdkWorld::NpcIdOf(ZActor* p_Actor) const {
     if (!s_Ref || !s_Ref->GetType())
         return 0;
 
-    const uint64_t s_Id = s_Ref->GetType()->m_nEntityID;
+    const uint64_t s_Id = ActorId(s_Ref);
     const auto s_It = m_NpcsById.find(s_Id);
     return s_It != m_NpcsById.end() && s_It->second == p_Actor ? s_Id : 0;
 }
@@ -2975,8 +3023,10 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
         return;
 
     // Entity ids come from the mission's templates, so the same NPC has the same id on both machines.
-    // An id shared by two actors (one template instanced twice) can't be matched up reliably
-    // between the machines, so those actors aren't synced at all.
+    // An id shared by two actors (one template instanced twice) says nothing to the partner: those go
+    // by their place in the scene's tree (m_ActorKeys, found with the doors a few seconds into the
+    // mission), which is the same in both games. They were never synced at all before 0.15.0 sync
+    // fix 14. One that isn't in the tree is left out still.
     auto& s_IdCount = m_IdCountScratch;
     s_IdCount.clear();
 
@@ -2997,10 +3047,17 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
         if (!s_Actor || s_Actor == m_PartnerActor || !s_Entry.m_entityRef || !s_Entry.m_entityRef->GetType())
             continue;
 
-        const uint64_t s_Id = s_Entry.m_entityRef->GetType()->m_nEntityID;
+        uint64_t s_Id = s_Entry.m_entityRef->GetType()->m_nEntityID;
+        bool s_Unshared = s_IdCount[s_Id] == 1;
+
+        // Once it goes by its key it does so for good, also when it is the only one left of its id.
+        if (const auto s_Key = m_ActorKeys.find(s_Entry.m_entityRef.m_pObj); s_Key != m_ActorKeys.end()) {
+            s_Id = s_Key->second;
+            s_Unshared = true;
+        }
 
         // Names and targets, for the logs (enabled or not; one id shared by two: the first one's).
-        if (s_IdCount[s_Id] == 1 && !m_NpcNames.count(s_Id) && s_Actor->m_sActorName.c_str())
+        if (s_Unshared && !m_NpcNames.count(s_Id) && s_Actor->m_sActorName.c_str())
             m_NpcNames.emplace(s_Id, s_Actor->m_sActorName.c_str());
 
         if (s_Actor->m_bContractTarget)
@@ -3011,7 +3068,7 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
             continue;
         }
 
-        if (s_IdCount[s_Id] > 1) {
+        if (!s_Unshared) {
             ++s_Shared;
             continue;
         }
@@ -3040,8 +3097,8 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
     if (m_Now >= m_NextListLog && (p_Out.size() != m_ListLogged[0] || s_Shared != m_ListLogged[1] || s_Disabled != m_ListLogged[2]) &&
         CoopLog::On(coop::LogLevel::Info)) {
         m_NextListLog = m_Now + 10.0;
-        CoopLog::Fmt(coop::LogLevel::Info, "npcs", "%zu NPCs can be shared; %zu left out (actors sharing an id: they never sync), %zu not in the mission yet",
-            p_Out.size(), s_Shared, s_Disabled);
+        CoopLog::Fmt(coop::LogLevel::Info, "npcs", "%zu NPCs can be shared (%zu of them by their place in the scene); %zu left out (actors sharing an id: they never sync), %zu not in the mission yet",
+            p_Out.size(), m_ActorKeys.size(), s_Shared, s_Disabled);
         m_ListLogged[0] = p_Out.size();
         m_ListLogged[1] = s_Shared;
         m_ListLogged[2] = s_Disabled;
@@ -3208,8 +3265,129 @@ void SdkWorld::SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf) {
             return;
         }
 
+        // Already standing there (most puppets, most frames: standing about): not set again. Setting
+        // a character's transform moves it through the engine's spatial and physics bookkeeping,
+        // and every puppet every frame was most of the mod's 5-6 ms a frame on the client (290
+        // puppets in Bangkok; the host, with 4, took 1 ms). One its legs moved off is set as before.
+        const coop::Transform s_Now = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+
+        if (coop::Distance(s_Now.pos, p_Xf.pos) < 0.002f && coop::AngleBetween(s_Now.rot, p_Xf.rot) < 0.002f) {
+            ++m_PlacesSkipped;
+            return;
+        }
+
+        ++m_Places;
         s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
+
+        // One that is metres off although it is placed every frame: does the placing not take at all
+        // (read back right after), or is it undone before the next frame? The log says which, once
+        // per NPC every 20 s: what would really hold such a body in place depends on it.
+        if (const float s_Off = coop::Distance(s_Now.pos, p_Xf.pos); s_Off > 5.f) {
+            auto& [s_Frames, s_ToldAt] = m_PlaceUndone[p_Id];
+
+            if (++s_Frames >= 30 && m_Now - s_ToldAt > 20.0) {
+                s_ToldAt = m_Now;
+                const coop::Vec3 s_After = ToTransform(s_Spatial->GetObjectToWorldMatrix()).pos;
+                const ZEntityRef s_Parent = s_Ref.GetLogicalParent();
+                CoopLog::Fmt(coop::LogLevel::Info, "npcs",
+                    "%016llx (%s) placed %u frames running and still %.1f m off: right after placing it reads %.1f m off (%s); dragged %d, activated %d, parent %d",
+                    static_cast<unsigned long long>(p_Id), s_Actor->m_sActorName.c_str() ? s_Actor->m_sActorName.c_str() : "?", s_Frames, s_Off,
+                    coop::Distance(s_After, p_Xf.pos), coop::Distance(s_After, p_Xf.pos) < 1.f ? "it takes, and is undone later in the frame" : "it doesn't take at all",
+                    s_Actor->m_bIsBeingDragged ? 1 : 0, s_Actor->m_bActorActivated ? 1 : 0, s_Parent ? 1 : 0);
+            }
+        }
+        else if (!m_PlaceUndone.empty())
+            m_PlaceUndone.erase(p_Id);
     }
+}
+
+void SdkWorld::PlaceStrayPuppets() {
+    if (!m_LatePlace || !m_InScene || m_PinTestYaw != 0.f)
+        return;
+
+    for (const auto& [s_Id, s_Pin] : m_NpcPins) {
+        // Placed this very frame, that is: not one let go, nor one placed every other frame.
+        if (s_Pin.at != m_Now)
+            continue;
+
+        ZActor* s_Actor = FindNpc(s_Id);
+
+        if (!s_Actor || s_Actor == m_RemoteVictim || s_Actor == m_LocalVictim || s_Actor->IsDead() || Pacified(s_Actor) || s_Actor->m_bIsBeingDragged)
+            continue;
+
+        ZEntityRef s_Ref;
+        s_Actor->GetID(s_Ref);
+        auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>();
+
+        if (!s_Spatial)
+            continue;
+
+        const float s_Off = coop::Distance(ToTransform(s_Spatial->GetObjectToWorldMatrix()).pos, s_Pin.xf.pos);
+
+        // A step's worth is its walk (it is drawn right all the same, see PoseHook's pins).
+        if (!(s_Off > 0.5f) || s_Off > 5000.f)
+            continue;
+
+        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Pin.xf));
+        Stray& s_Stray = m_Strays[s_Id];
+
+        if (s_Stray.frames == 0 || m_Now - s_Stray.seenAt > 1.0) {
+            s_Stray.since = m_Now;
+            s_Stray.frames = 0;
+        }
+
+        ++s_Stray.frames;
+        s_Stray.off = s_Off;
+        s_Stray.seenAt = m_Now;
+
+        if (s_Stray.frames >= 30 && m_Now - s_Stray.toldAt > 20.0) {
+            s_Stray.toldAt = m_Now;
+            CoopLog::Fmt(coop::LogLevel::Info, "npcs", "%016llx (%s) is moved off by the game every frame (%.1f m just now) and put back after it, for %.0f s so far",
+                static_cast<unsigned long long>(s_Id), s_Actor->m_sActorName.c_str() ? s_Actor->m_sActorName.c_str() : "?", s_Off, m_Now - s_Stray.since);
+        }
+    }
+
+    // One that stays by itself again.
+    std::erase_if(m_Strays, [&](const auto& p_Stray) {
+        if (m_Now - p_Stray.second.seenAt < 5.0)
+            return false;
+
+        if (p_Stray.second.toldAt > 0.0)
+            CoopLog::Fmt(coop::LogLevel::Info, "npcs", "%016llx stays where it is put again", static_cast<unsigned long long>(p_Stray.first));
+
+        return true;
+    });
+}
+
+void SdkWorld::PrepareStandIn() {
+    // The two helpers of the stand-in are made from text, which takes the SDK a second or more the
+    // first time: both games stood still for it just as the mission had begun (1.2 to 1.6 s, in every
+    // log). Done here instead, as the level has loaded and its loading screen is still up.
+    LARGE_INTEGER s_From, s_To, s_Freq;
+    QueryPerformanceCounter(&s_From);
+    bool s_Any = false;
+
+    for (auto [s_Json, s_Keep] : { std::pair { c_PartnerAiJson, &m_AiFactories }, std::pair { c_PartnerUnseenJson, &m_UnseenFactories } }) {
+        if (s_Keep->loaded)
+            continue;
+
+        s_Any = true;
+
+        if (SDK()->LoadQnEntity(ZString(std::string_view(s_Json)), s_Keep->blueprint, s_Keep->factory))
+            s_Keep->loaded = true;
+    }
+
+    // (Asked for now as well, so it is there when the partner is.)
+    bool s_Failed = false;
+    PartnerTemplate(s_Failed);
+
+    if (!s_Any)
+        return;
+
+    QueryPerformanceCounter(&s_To);
+    QueryPerformanceFrequency(&s_Freq);
+    CoopLog::Fmt(coop::LogLevel::Info, "partner", "its helpers made ready behind the loading screen, in %lld ms",
+        static_cast<long long>((s_To.QuadPart - s_From.QuadPart) * 1000 / std::max<long long>(s_Freq.QuadPart, 1)));
 }
 
 void SdkWorld::FlushNpcPins() {
@@ -3367,13 +3545,32 @@ void SdkWorld::ShowNpcPose(uint64_t p_Id, const coop::Pose& p_Pose) {
         return;
 
     if (void* s_Animator = AnimatorOf(s_Actor)) {
+        // Its body rebuilt since (a change of clothes brings a new animator): the old one's slot is
+        // given back. Slots of bodies gone, and of NPCs gone from the mission (below), were never
+        // given back: once all were taken, no more NPCs got their animations and slid about
+        // (0.15.0 sync fix 15).
+        void*& s_Had = m_PosedAnimators[p_Id];
+
+        if (s_Had && s_Had != s_Animator)
+            PoseHook::ClearPoseFor(s_Had);
+
+        s_Had = s_Animator;
         PoseToBones(p_Pose, m_NpcPoseBones);
         PoseHook::SetPoseFor(s_Animator, m_NpcPoseBones);
     }
 }
 
 void SdkWorld::ClearNpcPose(uint64_t p_Id) {
-    if (ZActor* s_Actor = FindNpc(p_Id); s_Actor && s_Actor != m_RemoteVictim)
+    ZActor* s_Actor = FindNpc(p_Id);
+
+    if (const auto s_Had = m_PosedAnimators.find(p_Id); s_Had != m_PosedAnimators.end()) {
+        if (!s_Actor || s_Actor != m_RemoteVictim || s_Had->second != AnimatorOf(s_Actor))
+            PoseHook::ClearPoseFor(s_Had->second);
+
+        m_PosedAnimators.erase(s_Had);
+    }
+
+    if (s_Actor && s_Actor != m_RemoteVictim)
         PoseHook::ClearPoseFor(AnimatorOf(s_Actor));
 }
 
@@ -3431,8 +3628,33 @@ void SdkWorld::KillNpc(uint64_t p_Id) {
     const int s_Try = m_KillTries[p_Id]++;
     const EDeathBehavior s_Way = c_Ways[std::min(s_Try, 3)];
 
-    CoopLog::Fmt(coop::LogLevel::Info, "kill", "%s killed here for the partner (try %d, death behaviour %d)", s_Actor->m_sActorName.c_str(),
-        s_Try + 1, static_cast<int>(s_Way));
+    // The game's kill does nothing to one that counts as alive with no hit points left. That is one
+    // caught on its way down (state 2: neither up nor dead), and it stayed so: Savitree Srisak and
+    // "Crusher" Lewis were killed 8 times over, round after round, and stood there (0.15.0 sync fix 19).
+    int32_t s_State = 0;
+    CopyGuarded(reinterpret_cast<const uint8_t*>(s_Actor) + 0x1188, &s_State, sizeof(s_State));
+    const float s_Hits = s_Actor->m_fCurrentHitPoints;
+    CoopLog::Fmt(coop::LogLevel::Info, "kill", "%s killed here for the partner (try %d, death behaviour %d; it had %.1f hit points, state %d)",
+        s_Actor->m_sActorName.c_str(), s_Try + 1, static_cast<int>(s_Way), s_Hits, s_State);
+
+    // Not held up by the partner's pose or place while it falls.
+    ClearNpcPose(p_Id);
+    m_NpcPins.erase(p_Id);
+
+    if (s_Try > 0 && !(s_Hits > 0.f))
+        s_Actor->m_fCurrentHitPoints = 1.f;
+
+    // It won't go down the game's way: it falls all the same, and is dead by our word. (A target gets
+    // every try first: the mission has to see it die.)
+    if (s_Try >= (IsTarget(p_Id) ? 28 : 5) && Functions::ZHM5BaseCharacter_ActivateRagdoll->Exists()) {
+        CoopLog::Fmt(coop::LogLevel::Warn, "kill", "%s doesn't die the game's way: put down as a body", s_Actor->m_sActorName.c_str());
+        NotePartnerVictim(s_Actor);
+        m_DownForPartner.insert(p_Id);
+        Functions::ZHM5BaseCharacter_ActivateRagdoll->Call(s_Actor, false);
+        g_KilledDown.insert(s_Actor);
+        CrashGuards::SetPuppet(s_Actor, true);
+        return;
+    }
 
     if (m_Trace) {
         char s_Text[96];
@@ -3603,6 +3825,10 @@ void SetItemShown(ZHM5Item* p_Item, ZEntityRef p_Ref, bool p_Shown) {
 bool EachTakesTheirOwn(const ZHM5Item* p_Item) {
     if (!p_Item || !p_Item->m_pItemConfigDescriptor)
         return false;
+
+    // Named by a mission's own objectives, whatever its type (0.15.0 sync fix 14).
+    if (const ZString s_Repo = p_Item->m_pItemConfigDescriptor->m_ItemID.ToString(); coop::IsObjectiveItem(std::string(s_Repo.c_str(), s_Repo.size())))
+        return true;
 
     switch (p_Item->m_pItemConfigDescriptor->m_ItemConfig.m_ItemType) {
         case eItemType::eOther_GenericPickup:
@@ -4980,14 +5206,24 @@ void SdkWorld::ResendAllBodies(std::vector<coop::ItemChange>& p_Out) {
                 continue;
         }
 
-        const bool s_Hidden = s_Actor->m_bBodyHidden;
+        // Put away: by the game's flag, by its word (OnGameBodyHidden: Mendoza's containers never set
+        // the flag), or by the partner. Told by the flag alone, a body dumped before a reconnect was
+        // told as lying in the open, and lay there again in the other game (0.15.0 sync fix 15).
         auto& s_Body = m_Bodies[s_Id];
+        const bool s_Hidden = s_Actor->m_bBodyHidden || m_HiddenByGame.count(s_Id) != 0 || s_Body.peerHidden;
         s_Body.agreed = s_Body.last = s_Xf.pos;
         s_Body.hidden = s_Hidden;
         s_Body.handled = false;
         p_Out.push_back({ s_Id, static_cast<uint8_t>(coop::ItemFlag_Body | coop::ItemFlag_Again | (s_Hidden ? coop::ItemFlag_BodyHidden : 0)), s_Xf });
         ++s_Told;
     }
+
+    // The doors either player (or an NPC) opened or closed since the mission began, as they are now:
+    // a partner back from a crash or a dropped link had them all as the mission starts with them.
+    // (The client's word goes first and the host's a moment later, as for bodies.)
+    for (const auto& [s_Key, s_Door] : m_Doors)
+        if (s_Door.changed)
+            p_Out.push_back({ s_Key, static_cast<uint8_t>(coop::ItemFlag_Door | (s_Door.open ? coop::ItemFlag_DoorOpen : 0)), {} });
 
     // Put away and then taken out of the mission by the game: hidden where it was last seen.
     for (const auto& [s_Id, s_Body] : m_Bodies) {
@@ -5145,7 +5381,7 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::ItemChange>& p_Out) {
         coop::BodyPresence s_Presence = coop::BodyPresence::Absent;
 
         for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
-            if (s_Entry.m_pInterfaceRef && s_Entry.m_entityRef && s_Entry.m_entityRef->GetType() && s_Entry.m_entityRef->GetType()->m_nEntityID == s_Id) {
+            if (s_Entry.m_pInterfaceRef && s_Entry.m_entityRef && ActorId(s_Entry.m_entityRef) == s_Id) {
                 s_Presence = s_Entry.m_pInterfaceRef->m_bEnabled ? coop::BodyPresence::Enabled : coop::BodyPresence::Disabled;
                 break;
             }
@@ -5263,7 +5499,7 @@ void SdkWorld::OnActorOutfitSet(ZActor* p_Actor, ZGlobalOutfitKit* p_Kit, int32_
     if (!s_Ref || !s_Ref->GetType())
         return;
 
-    const uint64_t s_Id = s_Ref->GetType()->m_nEntityID;
+    const uint64_t s_Id = ActorId(s_Ref);
 
     if (const auto s_It = m_NpcsById.find(s_Id); s_It == m_NpcsById.end() || s_It->second != p_Actor)
         return;
@@ -5537,7 +5773,16 @@ std::string SdkWorld::LocalHeldItem() const {
     float s_BestHand = 1e9f;
 
     ForEachItem([&](uint64_t, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
-        if (!s_Owner.Has(p_Item->m_pOwner) || !p_Item->m_pItemConfigDescriptor || !ItemDrawn(p_Item))
+        if (!s_Owner.Has(p_Item->m_pOwner) || !p_Item->m_pItemConfigDescriptor)
+            return;
+
+        // A briefcase is never in a pocket: ours, it is in our 47's hand, whatever its geometry
+        // says, and never on its back (carried at the side, it hangs where a slung rifle sits).
+        // Players saw the partner walk about with nothing in hand while they carried one (0.15.0
+        // sync fix 13: in Bangkok it was never told at all).
+        const bool s_Case = ItemKind(p_Item) == static_cast<int>(EAnimSetType::EAST_SUITCASE);
+
+        if (!s_Case && !ItemDrawn(p_Item))
             return;
 
         const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
@@ -5550,6 +5795,12 @@ std::string SdkWorld::LocalHeldItem() const {
 
         if (s_Repo.empty())
             return;
+
+        if (s_Case) {
+            s_BestHand = -1e9f; // nothing else is in hand with it
+            m_HeldItem = WithKind(s_Repo, p_Item);
+            return;
+        }
 
         if (OnBack(s_At)) {
             if (m_BackItem.empty())
@@ -6235,21 +6486,95 @@ void SdkWorld::FindDoors() {
 
     std::vector<WorldScript::Watched> s_Watch;
 
+    // Actors sharing an entity id with another (in the mission or waiting to come in): by their
+    // place in the scene, in the same walk (see ListNpcs).
+    std::unordered_set<const void*> s_SameId;
+    {
+        std::unordered_map<uint64_t, std::vector<const void*>> s_ByActorId;
+
+        for (const auto& s_Entry : Globals::ActorManager->m_activatedActors)
+            if (s_Entry.m_pInterfaceRef && s_Entry.m_pInterfaceRef != m_PartnerActor && s_Entry.m_entityRef && s_Entry.m_entityRef->GetType())
+                s_ByActorId[s_Entry.m_entityRef->GetType()->m_nEntityID].push_back(s_Entry.m_entityRef.m_pObj);
+
+        for (const auto& [s_Own, s_Objects] : s_ByActorId)
+            if (s_Objects.size() > 1)
+                s_SameId.insert(s_Objects.begin(), s_Objects.end());
+    }
+
+    m_ActorKeys.clear();
+
+    // The things that roll dice (see ScriptDice.h).
+    const STypeID* s_DiceTypes[ScriptDice::KindCount] {};
+
+    if (m_ScriptDice) {
+        static constexpr const char* c_DiceNames[ScriptDice::KindCount] = { "", "ZRandomTimerEntity", "ZSignalRandomRouteEntity_void", "ZRandomSelector", "ZCharacterSpeakEntity" };
+
+        for (int k = 1; k < ScriptDice::KindCount; ++k)
+            if (ScriptDice::CodeKnown(static_cast<ScriptDice::Kind>(k)))
+                s_DiceTypes[k] = (*Globals::TypeRegistry)->GetTypeID(ZString(std::string_view(c_DiceNames[k])));
+            else
+                CoopLog::Fmt(coop::LogLevel::Info, "dice", "%s: not the code it was read from in this game build, left alone", c_DiceNames[k]);
+    }
+
+    // What of all these an entity is, by its class: the 2 million entities of a level are of a few
+    // hundred classes, and things of one class share their list of interfaces.
+    enum : uint8_t { Is_Single = 1, Is_Double = 2, Is_Hackable = 4, Is_Dice = 8 }; // (dice kind in the bits above)
+    size_t s_DiceOdd = 0;
+    std::unordered_map<const void*, uint8_t> s_Classes;
+    const void* s_LastClass = nullptr;
+    uint8_t s_LastBits = 0;
+
+    const auto s_BitsOf = [&](const ZEntityRef& p_Ref) -> uint8_t {
+        const auto* s_Entity = p_Ref.GetEntity();
+        const auto* s_Type = s_Entity ? s_Entity->GetType() : nullptr;
+        const void* s_Class = s_Type ? s_Type->m_pInterfaceData : nullptr;
+
+        if (!s_Class)
+            return 0;
+
+        if (s_Class == s_LastClass)
+            return s_LastBits;
+
+        if (const auto s_It = s_Classes.find(s_Class); s_It != s_Classes.end()) {
+            s_LastClass = s_Class;
+            return s_LastBits = s_It->second;
+        }
+
+        uint8_t s_Bits = (s_Single && p_Ref.QueryInterface(s_Single) ? Is_Single : 0) | (s_Double && p_Ref.QueryInterface(s_Double) ? Is_Double : 0) |
+            (s_Hackable && p_Ref.QueryInterface(s_Hackable) ? Is_Hackable : 0);
+
+        for (int k = 1; k < ScriptDice::KindCount; ++k)
+            if (s_DiceTypes[k] && p_Ref.QueryInterface(s_DiceTypes[k]))
+                s_Bits |= static_cast<uint8_t>(Is_Dice | (k << 4));
+
+        // (A list for each thing after all: asked each time, not remembered.)
+        if (s_Classes.size() < 20000)
+            s_Classes.emplace(s_Class, s_Bits);
+
+        s_LastClass = s_Class;
+        return s_LastBits = s_Bits;
+    };
+
     LARGE_INTEGER s_Start, s_End, s_Freq;
     QueryPerformanceCounter(&s_Start);
 
     ForEachSceneEntity([&](uint64_t p_Key, const ZEntityRef& p_Ref) {
-        if (s_Single && p_Ref.QueryInterface(s_Single))
+        const uint8_t s_Bits = s_BitsOf(p_Ref);
+
+        if (s_Bits & Is_Single)
             m_Doors[p_Key] = { p_Ref, false, false, false };
-        else if (s_Double && p_Ref.QueryInterface(s_Double))
+        else if (s_Bits & Is_Double)
             m_Doors[p_Key] = { p_Ref, false, false, true };
+
+        if (!s_SameId.empty() && s_SameId.contains(p_Ref.m_pObj))
+            m_ActorKeys.emplace(p_Ref.m_pObj, Mix(p_Key, 0xAC70) | 1); // never 0
 
         if (const auto s_It = s_Actions.find(p_Ref.m_pObj); s_It != s_Actions.end() && s_It->second.key == 0) {
             s_It->second.key = Mix(p_Key, 0xAC71) | 1;
             s_Watch.push_back(s_It->second);
             m_ScriptRefs[s_It->second.key] = p_Ref;
         }
-        else if (s_Hackable && s_It == s_Actions.end() && s_Watch.size() < 16384 && p_Ref.QueryInterface(s_Hackable)) {
+        else if ((s_Bits & Is_Hackable) && s_It == s_Actions.end() && s_Watch.size() < 16384) {
             WorldScript::Watched s_Target;
             s_Target.object = p_Ref.m_pObj;
             s_Target.key = Mix(p_Key, 0xAC71) | 1;
@@ -6270,6 +6595,38 @@ void SdkWorld::FindDoors() {
             ++s_Hackables;
         }
 
+        if (s_Bits & Is_Dice) {
+            ScriptDice::Thing s_Thing;
+            s_Thing.kind = static_cast<ScriptDice::Kind>(s_Bits >> 4);
+            s_Thing.key = Mix(p_Key, 0xD1CE) | 1;
+            s_Thing.object = p_Ref.m_pObj;
+            s_Thing.base = static_cast<uint8_t*>(p_Ref.QueryInterface(s_DiceTypes[s_Thing.kind]));
+            const auto s_Prop = [&](const char* p_Name) { return const_cast<uint8_t*>(PropertyAddress(p_Ref, p_Name)); };
+            const auto s_Lies = [&](const char* p_Name, size_t p_At) { return s_Thing.base && s_Prop(p_Name) == s_Thing.base + p_At; };
+            bool s_Right = false;
+
+            // Its known properties lie where the numbers beside them were read.
+            switch (s_Thing.kind) {
+                case ScriptDice::Timer:
+                    s_Thing.shortest = reinterpret_cast<float*>(s_Prop("m_fMinTime"));
+                    s_Thing.longest = reinterpret_cast<float*>(s_Prop("m_fMaxTime"));
+                    s_Thing.chance = reinterpret_cast<float*>(s_Prop("m_fProbability"));
+                    s_Right = s_Thing.shortest && s_Thing.longest && s_Thing.chance;
+                    break;
+                case ScriptDice::Ways: s_Right = s_Lies("m_nSeed", 0x18) && s_Lies("m_nMaxOutPinNum", 0x30) && s_Lies("m_bShuffleOnEachLoop", 0x34); break;
+                case ScriptDice::Selector: s_Right = s_Lies("m_Seed", 0x18) && s_Lies("m_Choices", 0x28); break;
+                case ScriptDice::Speech: s_Right = s_Lies("m_rCharacter", 0x80) && s_Lies("m_bEnableDistanceCulling", 0x9C); break;
+                default: break;
+            }
+
+            std::snprintf(s_Thing.name, sizeof(s_Thing.name), "%016llx", static_cast<unsigned long long>(p_Ref->GetType() ? p_Ref->GetType()->m_nEntityID : 0));
+
+            if (s_Right)
+                ScriptDice::Add(s_Thing);
+            else
+                ++s_DiceOdd;
+        }
+
         if (const auto s_It = s_BySpawner.find(p_Ref.m_pObj); s_It != s_BySpawner.end()) {
             for (const auto& [s_Object, s_OwnId] : s_It->second) {
                 if (!m_ItemKeys.contains(s_Object)) {
@@ -6288,6 +6645,20 @@ void SdkWorld::FindDoors() {
 
     for (auto& [s_Key, s_Door] : m_Doors)
         s_Door.known = ReadDoorOpen(s_Door.ref, s_Door.open);
+
+    // Two under one key after all (not seen): neither, rather than the wrong one.
+    if (!m_ActorKeys.empty()) {
+        std::unordered_map<uint64_t, int> s_Uses;
+
+        for (const auto& [s_Object, s_ActorKey] : m_ActorKeys)
+            ++s_Uses[s_ActorKey];
+
+        std::erase_if(m_ActorKeys, [&](const auto& p_Key) { return s_Uses[p_Key.second] > 1; });
+    }
+
+    if (!s_SameId.empty())
+        CoopLog::Fmt(coop::LogLevel::Info, "npcs", "%zu NPCs share an id with another: %zu of them told apart by their place in the scene, and shared",
+            s_SameId.size(), m_ActorKeys.size());
 
     // A door's own prompts are the door sync's. A prompt to open or close something that is none
     // of the doors the door sync knows (a gate of another kind: Dartmoor's manor gate opened in one
@@ -6349,6 +6720,12 @@ void SdkWorld::FindDoors() {
 
     WorldScript::SetWatched(std::move(s_Watch));
 
+    if (m_ScriptDice) {
+        ScriptDice::Ready();
+        CoopLog::Fmt(coop::LogLevel::Info, "dice", "%s; %zu that don't look as they should, left alone; %zu classes of things in the scene",
+            ScriptDice::Describe().c_str(), s_DiceOdd, s_Classes.size());
+    }
+
     QueryPerformanceCounter(&s_End);
     QueryPerformanceFrequency(&s_Freq);
 
@@ -6375,6 +6752,8 @@ void SdkWorld::CollectDoorChanges(std::vector<coop::ItemChange>& p_Out) {
     if (m_Doors.empty() || !GetLocalAvatar(s_Local))
         return;
 
+    ++m_DoorRound;
+
     for (auto& [s_Key, s_Door] : m_Doors) {
         const auto* s_Spatial = s_Door.ref.QueryInterface<ZSpatialEntity>();
 
@@ -6385,7 +6764,10 @@ void SdkWorld::CollectDoorChanges(std::vector<coop::ItemChange>& p_Out) {
         const coop::Vec3 s_Pos { s_M.Trans.x, s_M.Trans.y, s_M.Trans.z };
         const float s_Distance = coop::Distance(s_Pos, s_Local.pos);
 
-        if (s_Distance > 6.f)
+        // (Those far from our 47 twice a second: only NPCs use them.)
+        const bool s_Far = s_Distance > 6.f;
+
+        if (s_Far && (s_Key + m_DoorRound) % 5 != 0)
             continue;
 
         bool s_Open = false;
@@ -6393,30 +6775,65 @@ void SdkWorld::CollectDoorChanges(std::vector<coop::ItemChange>& p_Out) {
         if (!ReadDoorOpen(s_Door.ref, s_Open))
             continue;
 
-        // Only doors our 47 is right at: the ones it opened or closed. (NPCs open doors in both
-        // games on their own.) A double door or gate from further off its middle: our 47 opens one
+        // Our 47's: only doors it is right at. A double door or gate from further off its middle: our 47 opens one
         // of its wings, 2 m or more to the side (0.15.0 sync fix 12.9).
         const float s_Reach = s_Door.wide ? 4.f : 2.5f;
 
-        if (s_Door.known && s_Open != s_Door.open && s_Distance >= s_Reach && m_Now - s_Door.untoldLoggedAt > 5.0) {
-            s_Door.untoldLoggedAt = m_Now;
-            CoopLog::Fmt(coop::LogLevel::Debug, "doors", "%s %s %.1f m from our 47: not told (ours only within %.1f m)",
-                s_Door.wide ? "a double door" : "a door", s_Open ? "opened" : "closed", s_Distance, s_Reach);
+        if (!coop::DoorNews(s_Door, s_Open, m_Now))
+            continue;
+
+        // By an NPC our game runs (the one nearest to it, and within reach): in the partner's game that
+        // NPC is a puppet, which opens nothing, and it walked through the closed door there (0.15.0
+        // sync fix 15). One by a puppet isn't its doing, nor ours to tell.
+        const bool s_By47 = s_Distance < s_Reach;
+        uint64_t s_By = 0;
+
+        if (!s_By47) {
+            float s_Nearest = s_Door.wide ? 3.5f : 2.5f;
+
+            for (const auto& [s_Id, s_Npc] : m_NpcsById) {
+                coop::Transform s_Xf;
+
+                if (!s_Npc || s_Npc == m_PartnerActor || ActorDown(s_Npc) || !ActorTransform(s_Npc, s_Xf))
+                    continue;
+
+                if (const float s_D = coop::Distance(s_Xf.pos, s_Pos); s_D < s_Nearest) {
+                    s_Nearest = s_D;
+                    s_By = s_Id;
+                }
+            }
         }
 
-        if (s_Door.known && s_Open != s_Door.open && s_Distance < s_Reach) {
-            const float s_Side = s_M.YAxis.x * (s_Local.pos.x - s_Pos.x) + s_M.YAxis.y * (s_Local.pos.y - s_Pos.y);
-            const uint8_t s_Flags = coop::ItemFlag_Door | (s_Open ? coop::ItemFlag_DoorOpen : 0) |
-                (s_Side > 0.f ? coop::ItemFlag_DoorFromFront : 0);
-            p_Out.push_back({ s_Key, s_Flags, {} });
+        const bool s_Puppet = s_By && m_SessionPuppets.count(s_By) != 0;
+        const uint8_t s_OpenFlag = s_Open ? coop::ItemFlag_DoorOpen : 0;
 
-            if (m_Trace)
-                m_Trace(std::string("door: ") + (s_Door.wide ? "a double door " : "a door ") + (s_Open ? "opened" : "closed") +
-                    " by our 47, told to the partner");
+        switch (coop::WhoseDoor(s_Door, s_Open, s_By47, s_By && !s_Puppet, s_Puppet)) {
+            case coop::DoorTold::Ours: {
+                const float s_Side = s_M.YAxis.x * (s_Local.pos.x - s_Pos.x) + s_M.YAxis.y * (s_Local.pos.y - s_Pos.y);
+                p_Out.push_back({ s_Key, static_cast<uint8_t>(coop::ItemFlag_Door | s_OpenFlag | (s_Side > 0.f ? coop::ItemFlag_DoorFromFront : 0)), {} });
+
+                if (m_Trace)
+                    m_Trace(std::string("door: ") + (s_Door.wide ? "a double door " : "a door ") + (s_Open ? "opened" : "closed") +
+                        " by our 47, told to the partner");
+
+                break;
+            }
+
+            case coop::DoorTold::OurNpc:
+                p_Out.push_back({ s_Key, static_cast<uint8_t>(coop::ItemFlag_Door | s_OpenFlag), {} });
+                CoopLog::Fmt(coop::LogLevel::Debug, "doors", "%s %s by an NPC we run (%016llx), told to the partner", s_Door.wide ? "a double door" : "a door",
+                    s_Open ? "opened" : "closed", static_cast<unsigned long long>(s_By));
+                break;
+
+            case coop::DoorTold::No:
+                if (!s_Far && m_Now - s_Door.untoldLoggedAt > 5.0) {
+                    s_Door.untoldLoggedAt = m_Now;
+                    CoopLog::Fmt(coop::LogLevel::Debug, "doors", "%s %s %.1f m from our 47: not told (ours only within %.1f m)",
+                        s_Door.wide ? "a double door" : "a door", s_Open ? "opened" : "closed", s_Distance, s_Reach);
+                }
+
+                break;
         }
-
-        s_Door.open = s_Open;
-        s_Door.known = true;
     }
 }
 
@@ -6433,7 +6850,10 @@ void SdkWorld::ApplyPeerDoor(const coop::ItemChange& p_Change) {
     const bool s_Open = (p_Change.flags & coop::ItemFlag_DoorOpen) != 0;
     bool s_Now = false;
 
-    if (ReadDoorOpen(s_Door.ref, s_Now) && s_Now == s_Open)
+    const bool s_Readable = ReadDoorOpen(s_Door.ref, s_Now);
+
+    // Taken as known, so it isn't sent back.
+    if (!coop::PeerDoor(s_Door, s_Open, s_Readable, s_Now, m_Now))
         return;
 
     // Swung away from where the partner stood, as theirs did.
@@ -6441,10 +6861,6 @@ void SdkWorld::ApplyPeerDoor(const coop::ItemChange& p_Change) {
         s_Door.ref.SignalInputPin(ZString("CloseDoor"));
     else
         s_Door.ref.SignalInputPin(ZString(std::string_view((p_Change.flags & coop::ItemFlag_DoorFromFront) ? "OpenDoorIn" : "OpenDoorOut")));
-
-    // Taken as known, so it isn't sent back.
-    s_Door.open = s_Open;
-    s_Door.known = true;
 
     if (m_Trace)
         m_Trace(std::string("door: ") + (s_Open ? "opened" : "closed") + " by the partner");
@@ -7529,7 +7945,10 @@ void SdkWorld::UpdateScriptSync() {
 
     for (const auto& s_Fired : m_ScriptFired) {
         char s_Text[80];
-        std::snprintf(s_Text, sizeof(s_Text), "%llu %u %d %u", static_cast<unsigned long long>(s_Fired.key), s_Fired.pin, s_Fired.kind, s_Fired.bits);
+        // With when it was set off here: the partner's game tells a posture from a switch by how far
+        // apart start and end were set off, not by how they arrived.
+        std::snprintf(s_Text, sizeof(s_Text), "%llu %u %d %u %u", static_cast<unsigned long long>(s_Fired.key), s_Fired.pin, s_Fired.kind, s_Fired.bits,
+            static_cast<unsigned>(s_Fired.at));
         Tell("Coop_Pin", s_Text);
 
         if (m_Trace)
@@ -7541,13 +7960,14 @@ void SdkWorld::UpdateScriptSync() {
 // theirs (sitting down on a bench, standing up) isn't done here, where it took OUR 47 to the bench.
 void SdkWorld::ApplyPeerScriptPin(const std::string& p_Text) {
     unsigned long long s_Key = 0;
-    unsigned s_Pin = 0, s_Bits = 0;
+    unsigned s_Pin = 0, s_Bits = 0, s_At = 0;
     int s_Kind = 0;
+    const int s_Read = std::sscanf(p_Text.c_str(), "%llu %u %d %u %u", &s_Key, &s_Pin, &s_Kind, &s_Bits, &s_At);
 
-    if (std::sscanf(p_Text.c_str(), "%llu %u %d %u", &s_Key, &s_Pin, &s_Kind, &s_Bits) < 2 || !m_InScene || !WorldScript::Shared())
+    if (s_Read < 2 || !m_InScene || !WorldScript::Shared())
         return;
 
-    if (!m_Postures.Add({ s_Key, s_Pin, s_Kind, s_Bits, m_Now }))
+    if (!m_Postures.Add({ s_Key, s_Pin, s_Kind, s_Bits, m_Now, s_Read >= 5 ? s_At / 1000.0 : m_Now }))
         BlackBox::Note("script", "the partner's %s of %016llx: that interaction moved our 47 before, not done here", WorldScript::PinName(s_Pin).c_str(), s_Key);
 }
 

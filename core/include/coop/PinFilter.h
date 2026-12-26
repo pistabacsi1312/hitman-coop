@@ -15,6 +15,7 @@ struct PinFire {
     uint32_t pin = 0;
     int kind = 0;     // the value's type (the plugin's WorldScript::ValueKind)
     uint32_t bits = 0;
+    uint64_t at = 0;  // when it was set off, ms (set by PinFilter::Fired)
 };
 
 enum class PinVerdict : uint8_t {
@@ -87,7 +88,8 @@ struct HeldPin {
     uint32_t pin = 0;
     int kind = 0;
     uint32_t bits = 0;
-    double at = 0.0;
+    double at = 0.0;     // when it came here
+    double fired = -1.0; // when it was set off in the partner's game, their seconds (below 0: not known)
 };
 
 struct PostureTuning {

@@ -346,6 +346,8 @@ enum NpcCheckFlags : uint8_t {
     NpcCheck_Pacified = 1 << 1,
     NpcCheck_SenderRuns = 1 << 2,  // the sender's game runs it (its AI); else it's the receiver's
     NpcCheck_Puppet = 1 << 3,      // the sender plays it from the receiver's stream now
+    NpcCheck_BodyAway = 1 << 4,    // ... and its body is off its placings: the position is where it is drawn
+    NpcCheck_Target = 1 << 5,      // one of the mission's targets in the sender's game
 };
 struct NpcCheckEntry {
     uint64_t id = 0;

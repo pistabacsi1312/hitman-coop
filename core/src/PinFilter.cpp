@@ -55,8 +55,10 @@ PinVerdict PinFilter::Fired(const PinFire& p_Fire, uint64_t p_NowMs, bool p_Shar
     if (const auto s_It = m_QuietUntil.find(s_Key); s_It != m_QuietUntil.end() && p_NowMs < s_It->second)
         return PinVerdict::JustDone;
 
-    if (m_Pending.size() < maxPending)
+    if (m_Pending.size() < maxPending) {
         m_Pending.push_back({ p_Fire, p_NowMs + singleForMs });
+        m_Pending.back().fire.at = p_NowMs;
+    }
 
     return PinVerdict::Candidate;
 }
@@ -103,10 +105,14 @@ bool PostureFilter::Add(const HeldPin& p_Pin) {
         s_Group->first = p_Pin.at;
     }
 
+    // By when they were set off there: a freeze in either game brings a switch's start and end here in
+    // one frame, and by when they came it read as sitting down and wasn't done (0.15.0 sync fix 15).
+    const double s_At = p_Pin.fired >= 0.0 ? p_Pin.fired : p_Pin.at;
+
     if (p_Pin.pin == PostureTuning::started)
-        s_Group->startedAt = p_Pin.at;
+        s_Group->startedAt = s_At;
     else if (p_Pin.pin == PostureTuning::completed)
-        s_Group->completedAt = p_Pin.at;
+        s_Group->completedAt = s_At;
 
     s_Group->pins.push_back(p_Pin);
     return true;
