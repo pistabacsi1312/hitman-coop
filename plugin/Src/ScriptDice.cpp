@@ -44,6 +44,7 @@ namespace {
         bool usable = false;
         bool touched = false;
         uint8_t next = 0xFF;                               // ways: which was next, as last logged
+        uint8_t logged = 0;
     };
 
     std::mutex g_Mutex;
@@ -311,7 +312,8 @@ void ScriptDice::Update(double p_MissionStart, bool p_Known, double p_Now) {
         if (!Alive(s_Held) || !Copy(s_Raw, s_Held.thing.base + 0x35, sizeof(s_Raw)))
             continue;
 
-        if (s_Held.next != 0xFF && s_Raw[0x10] != s_Held.next && s_Held.next < 16)
+        if (s_Held.next != 0xFF && s_Raw[0x10] != s_Held.next && s_Held.next < 16 && s_Held.logged < 6 && ++s_Held.logged)
+            // (The first few of each: some turn all the time, 22,000 lines in six minutes of Berlin.)
             CoopLog::Fmt(coop::LogLevel::Debug, "dice", "%016llx (%s) took way %u at %.1f s", static_cast<unsigned long long>(s_Held.thing.key),
                 s_Held.thing.name, s_Raw[s_Held.next], s_Mission);
 

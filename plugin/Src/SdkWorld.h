@@ -13,6 +13,7 @@
 #include "coop/PinFilter.h"
 #include "coop/HeldItems.h"
 #include "coop/HandProps.h"
+#include "coop/SharedFinds.h"
 #include "coop/Session.h"
 
 #include "Log.h"
@@ -321,6 +322,51 @@ public:
     void HoldPeerProps();
     void PutBackPeerProp(PeerProp& p_Prop);
     void ForgetLevelProps();
+    // One step of the walk through the scene: a thing made of others, and its name.
+    struct WalkStep {
+        ZEntityType** entity = nullptr;
+        ZEntityBlueprintFactoryBase* blueprint = nullptr;
+        uint64_t key = 0;
+    };
+    mutable std::vector<WalkStep> m_WalkPath;
+    void GatherSpotProps(const std::vector<WalkStep>& p_Roots);
+    // Finds, cameras and kills for both (coop/SharedFinds.h, 0.15.0 sync fix 22).
+    void NoteMissionEvent(const std::string& p_Name, const std::string& p_Json);
+    struct JustTaken {
+        uint64_t key = 0;
+        std::string repo;
+        double at = 0.0;
+        bool forEach = false; // told whatever the level says (a key, a document)
+    };
+    struct GivenFind {
+        std::string repo;
+        double at = 0.0;
+        bool done = false;
+    };
+    struct NearItem {
+        coop::Vec3 pos;
+        std::string repo;
+        bool forEach = false;
+    };
+    struct Device {
+        ZEntityRef ref;
+        const uint8_t* base = nullptr;
+        bool recorder = false;
+        coop::DeviceState state;
+    };
+    std::vector<JustTaken> m_JustTaken;
+    std::unordered_map<uint64_t, GivenFind> m_GivenFinds;
+    coop::FindWatch m_FindWatch;
+    std::unordered_map<uint64_t, Device> m_Devices; // cameras and recorders, by their place in the scene
+    mutable std::unordered_map<uint64_t, coop::HeldDownState> m_HeldStates;
+    void TellFinds();
+    void ApplyPeerFind(const std::string& p_Text);
+    void CheckGivenFinds();
+    void WatchDevices();
+    void ApplyPeerDevice(const std::string& p_Text);
+    static bool ReadDevice(const Device& p_Device, bool& p_Destroyed, bool& p_Evidence);
+    void NoteKilledWhileOut(uint64_t p_Id, ZActor* p_Actor) const;
+    std::vector<std::string> m_ToldFinds; // told again to a partner who comes back
     std::string DoorState();
     std::string GoToDoorTest();
 
@@ -785,7 +831,7 @@ private:
     void ForEachItem(F&& p_Do, bool p_All = false) const;
     // Placed items within reach of our 47 at the last scan: one gone from the world since (picked
     // up into a stack, used up) was taken by us.
-    std::unordered_map<uint64_t, coop::Vec3> m_NearItems;
+    std::unordered_map<uint64_t, NearItem> m_NearItems;
     // Our own items that the partner's game doesn't have (our loadout's, thrown ones): told with
     // their repository id when we let go of them, so a copy appears there.
     std::unordered_map<uint64_t, std::string> m_DynamicTold;
@@ -863,7 +909,7 @@ private:
     coop::Vec3 m_RemoteVictimDownPos;
     // Knocked out by the partner. There is no way to knock an NPC out on command, so here it is
     // killed without a ragdoll and held in the partner's last pose, but still reported as alive.
-    std::unordered_set<uint64_t> m_HeldDown;
+    mutable std::unordered_set<uint64_t> m_HeldDown;
     double m_RemotePoseTime = -100.0;
     double m_PartnerShownTime = 0.0;
     std::string m_TrackPath;

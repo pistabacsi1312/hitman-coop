@@ -1,3 +1,4 @@
+#include "MemoryNote.h"
 #include "HitmanCoop.h"
 #include "SplitScreenInput.h"
 #include "CoopText.h"
@@ -162,6 +163,11 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
             m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow, s_Places / s_Span, s_PlacesLeft / s_Span,
             s_Puppets > 0 && s_SkippedNow == 0 ? " (PUPPETS' AI ISN'T BEING SKIPPED: they run their own AI against the partner's positions)" : "",
             s_PinText);
+
+    // Memory, this game's and what is left on the PC and its graphics card: two games on one PC went
+    // down at the same instant with no crash report (Berlin, 28 December), as running out would have it.
+    if (CoopLog::On(coop::LogLevel::Info) && m_World.IsInScene())
+        CoopLog::Fmt(coop::LogLevel::Info, "memory", "%s", MemoryNote::Read().c_str());
 
     const uint32_t s_Empty = CrashGuards::EmptySlots();
 
@@ -2990,6 +2996,9 @@ DEFINE_PLUGIN_DETOUR(
 
         if (s_Name == "Pacify" || s_Name == "Kill")
             m_World.NotePacified(s_Json, s_Name == "Pacify");
+
+        // What the level counts of the things our 47 picks up (see coop/SharedFinds.h).
+        m_World.NoteMissionEvent(s_Name, s_Json);
 
         // A body put away by our 47 (see SdkWorld::OnGameBodyHidden).
         if (s_Name == "BodyHidden")
