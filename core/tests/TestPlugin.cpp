@@ -2,6 +2,7 @@
 // dumping, putting away), the stand-in's held items, the script sync's repeat filter.
 
 #include "coop/HandProps.h"
+#include "coop/SharedFinds.h"
 #include "coop/DoorTracker.h"
 #include "TestFramework.h"
 #include "coop/BodyTracker.h"
@@ -1345,4 +1346,115 @@ TEST(HandProps21_KeptFarAwayUntilUsed) {
     const Vec3 away { 103.f, 50.f, 3.f };
     WatchHandProp(u, true, hand, away, 2.0);
     CHECK(WatchHandProp(u, true, hand, away, 2.4) == PropNews::Gone);
+}
+
+// The times are those of the session on 28 December 2026 in Whittleton Creek and Berlin.
+TEST(Finds22_CluesAreToldFromSodaCans) {
+    using namespace coop;
+    const std::string c_Documents = "d41bf28a-67bb-4ce9-980d-301237f7c272", c_Can = "004ecac9-6aee-4b30-a073-4399a94535d8",
+        c_Box = "0f901c2c-3bcc-42f8-abc0-1f9b81fcd72f", c_Earpiece = "7bb00000-0000-0000-0000-000000000001";
+    FindWatch w;
+
+    w.OnEvent("ItemPickedUp", c_Can, 73.1, 10.0);
+    w.OnEvent("HoldingIllegalWeapon", "", 73.1, 10.0);
+    w.OnEvent("setpieces", "", 73.1, 10.0);
+    CHECK(!w.TakeFind(c_Can, 10.1));
+
+    w.OnEvent("ItemPickedUp", c_Documents, 80.25, 17.0);
+    w.OnEvent("One_Clue_Found", "", 80.25, 17.0);
+    w.OnEvent("When_Clue_Found", "", 80.25, 17.0);
+    CHECK(!w.TakeFind(c_Can, 17.1));
+    CHECK(w.TakeFind("D41BF28A-67BB-4CE9-980D-301237F7C272", 17.2)); // the item list writes them in capitals
+    CHECK(!w.TakeFind(c_Documents, 17.3));                            // once
+
+    // The level's word may come first.
+    w.OnEvent("Two_Clues_Found", "", 236.8, 60.0);
+    w.OnEvent("ItemPickedUp", c_Box, 236.8, 60.0);
+    CHECK(w.TakeFind(c_Box, 60.2));
+
+    w.OnEvent("ItemPickedUp", c_Earpiece, 185.490875, 90.0);
+    w.OnEvent("EarpieceObjectiveComplete", "", 185.490875, 90.0);
+    CHECK(w.TakeFind(c_Earpiece, 90.2));
+
+    // A level's event a moment later has nothing to do with it, and an old pick is forgotten.
+    w.OnEvent("ItemPickedUp", c_Can, 300.0, 100.0);
+    w.OnEvent("Three_Clues_Found", "", 300.4, 100.4);
+    CHECK(!w.TakeFind(c_Can, 100.5));
+    w.OnEvent("ItemPickedUp", c_Box, 400.0, 200.0);
+    w.OnEvent("Three_Clues_Found", "", 400.0, 200.0);
+    CHECK(!w.TakeFind(c_Box, 204.0));
+    CHECK(w.PickedSince(c_Box, 199.9));
+    CHECK(!w.PickedSince(c_Box, 200.1));
+
+    // Events without a time say nothing.
+    w.OnEvent("ItemPickedUp", c_Can, 0.0, 300.0);
+    w.OnEvent("One_Clue_Found", "", 0.0, 300.0);
+    CHECK(!w.TakeFind(c_Can, 300.1));
+}
+
+TEST(Finds22_AnObjectiveIsNeverLeftUnfinishable) {
+    using namespace coop;
+    CHECK(AfterGiving(true, false, 0.5) == FindEnd::Wait);
+    CHECK(AfterGiving(true, true, 0.5) == FindEnd::Hide);
+    CHECK(AfterGiving(true, false, 2.5) == FindEnd::Leave); // the game never saw it: ours stays to be taken
+    CHECK(AfterGiving(false, false, 2.5) == FindEnd::Hide);
+    CHECK(OneForEach("1066917F-2E04-4C54-B8CB-55CB1DCC2F26"));
+    CHECK(!OneForEach("0f901c2c-3bcc-42f8-abc0-1f9b81fcd72f"));
+
+    uint64_t s_Key = 0;
+    std::string s_Id;
+    CHECK(SplitFind("6672714803861258242 0f901c2c-3bcc-42f8-abc0-1f9b81fcd72f", s_Key, s_Id));
+    CHECK(s_Key == 6672714803861258242ull && s_Id == "0f901c2c-3bcc-42f8-abc0-1f9b81fcd72f");
+
+    for (const char* s_Bad : { "", " ", "5", "0 0f901c2c-3bcc-42f8-abc0-1f9b81fcd72f", "x 0f901c2c-3bcc-42f8-abc0-1f9b81fcd72f", "5 0f901c2c",
+             "5 0f901c2c-3bcc-42f8-abc0-1f9b81fcd72fa", "5 0f901c2c-3bcc-42f8-abc0_1f9b81fcd72f", "5 zf901c2c-3bcc-42f8-abc0-1f9b81fcd72f",
+             "123456789012345678901 0f901c2c-3bcc-42f8-abc0-1f9b81fcd72f" })
+        CHECK(!SplitFind(s_Bad, s_Key, s_Id));
+}
+
+TEST(Cameras22_BrokenForBoth) {
+    using namespace coop;
+    DeviceState a, b;
+    CHECK(WatchDevice(a, false, false) == DeviceNews::None);
+    CHECK(WatchDevice(b, false, false) == DeviceNews::None);
+    CHECK(WatchDevice(a, true, false) == DeviceNews::Destroyed);
+    CHECK(WatchDevice(a, true, false) == DeviceNews::None);
+    CHECK(PeerDevice(b, DeviceNews::Destroyed));
+    CHECK(WatchDevice(b, true, false) == DeviceNews::None); // not told back
+    CHECK(!PeerDevice(b, DeviceNews::Destroyed));           // told again (a rejoin): nothing
+
+    // Broken before it was first looked at: no news.
+    DeviceState c;
+    CHECK(WatchDevice(c, true, false) == DeviceNews::None);
+
+    // One not found here is never commanded.
+    DeviceState d;
+    CHECK(!PeerDevice(d, DeviceNews::Destroyed));
+
+    // The recorder: on tape in both, wiped by one.
+    DeviceState r, s;
+    WatchDevice(r, false, false);
+    CHECK(WatchDevice(r, false, true) == DeviceNews::None);
+    WatchDevice(s, false, true);
+    CHECK(WatchDevice(r, false, false) == DeviceNews::Erased);
+    CHECK(PeerDevice(s, DeviceNews::Erased));
+    CHECK(WatchDevice(s, false, false) == DeviceNews::None);
+    CHECK(!PeerDevice(s, DeviceNews::Erased));
+
+    // Smashed with the tape in it: that is all there is to say.
+    DeviceState t;
+    WatchDevice(t, false, true);
+    CHECK(WatchDevice(t, true, false) == DeviceNews::Destroyed);
+}
+
+TEST(Kills22_NeckSnappedWhileOut) {
+    using namespace coop;
+    HeldDownState s;
+    CHECK(!KilledWhileOut(s, false, true));  // put down this instant, the game hasn't caught up
+    CHECK(!KilledWhileOut(s, true, true));   // out cold (the game calls that "dead" too)
+    CHECK(!KilledWhileOut(s, true, true));
+    CHECK(KilledWhileOut(s, false, true));   // and now dead
+    HeldDownState w;
+    CHECK(!KilledWhileOut(w, true, true));
+    CHECK(!KilledWhileOut(w, false, false)); // woken up: not killed
 }
