@@ -5,11 +5,15 @@
 
 namespace coop {
 
-static constexpr size_t c_HeaderSize = 2 + 2 + 2 + 4 + 1;
+static constexpr size_t c_HeaderSize = 2 + 2 + 2 + 8 + 1;
 static constexpr size_t c_MessageHeaderMax = 1 + 1 + 2 + 2;
 static constexpr uint8_t c_FlagReliable = 1;
 // More packets ahead than a live connection can skip (see Receive).
 static constexpr uint16_t c_ForeignJump = 1024;
+static constexpr uint32_t c_AckBits = 64;
+// On a lossy line: the second copy of a reliable message this long after the first, if it is no bigger than this.
+static constexpr double c_SpareAfter = 0.012;
+static constexpr size_t c_SpareSize = 400;
 
 Connection::Connection(Endpoint p_Remote, uint16_t p_InitialSeq, uint16_t p_InitialReliableId) :
     m_Remote(p_Remote),
@@ -30,13 +34,13 @@ bool Connection::SendReliable(MsgType p_Type, std::vector<uint8_t> p_Payload) {
     return true;
 }
 
-bool Connection::SendUnreliable(MsgType p_Type, std::vector<uint8_t> p_Payload) {
+bool Connection::SendUnreliable(MsgType p_Type, std::vector<uint8_t> p_Payload, MsgTag p_Tag) {
     if (p_Payload.size() > kMaxMessageSize) {
         ++m_Stats.unreliableDropped;
         return false;
     }
 
-    m_UnreliableOut.push_back({ p_Type, std::move(p_Payload) });
+    m_UnreliableOut.push_back({ p_Type, std::move(p_Payload), p_Tag });
     return true;
 }
 
@@ -87,7 +91,12 @@ void Connection::Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out) {
 
         // Backed off per message: on a link that drops a lot, a message resent every round trip
         // only added to the load that made it drop.
-        if (s_Pending.lastSent >= 0.0 && p_Now - s_Pending.lastSent < std::min(1.0, s_Resend * (1u << std::min<uint8_t>(s_Pending.sends > 0 ? s_Pending.sends - 1 : 0, 4))))
+        // One whose packet is known lost goes at once, and on a lossy line each a second time unasked.
+        const double s_Since = p_Now - s_Pending.lastSent;
+        const bool s_Spare = m_Lossy && s_Pending.sends == 1 && !s_Pending.spared && !s_Pending.lost && s_Since >= c_SpareAfter && s_Pending.payload.size() <= c_SpareSize;
+
+        if (s_Pending.lastSent >= 0.0 && !s_Pending.lost && !s_Spare &&
+            s_Since < std::min(1.0, s_Resend * (1u << std::min<uint8_t>(s_Pending.sends > 0 ? s_Pending.sends - 1 : 0, 4))))
             continue;
 
         if (!s_Push({ s_Pending.type, true, s_Pending.id, &s_Pending.payload })) {
@@ -95,11 +104,18 @@ void Connection::Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out) {
             break;
         }
 
-        if (s_Pending.lastSent >= 0.0)
+        if (s_Spare)
+            ++m_Stats.spares;
+        else if (s_Pending.lastSent >= 0.0)
             ++m_Stats.resends;
 
+        s_Pending.lost = false;
         s_Pending.lastSent = p_Now;
-        s_Pending.sends = static_cast<uint8_t>(std::min(255, s_Pending.sends + 1));
+
+        if (s_Spare)
+            s_Pending.spared = true;
+        else
+            s_Pending.sends = static_cast<uint8_t>(std::min(255, s_Pending.sends + 1));
     }
 
     // A burst bigger than one flush (a crowded mission's NPC positions, poses and the sync check in
@@ -112,13 +128,17 @@ void Connection::Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out) {
         if (p_Now - s_Msg.queuedAt > kUnreliableHold) {
             s_Msg.sent = true; // stale: let go
             ++m_Stats.unreliableDropped;
+
+            if (s_Msg.tag.kind)
+                m_LostTags.push_back(s_Msg.tag);
+
             continue;
         }
 
         if (s_Full)
             continue;
 
-        if (!s_Push({ s_Msg.type, false, 0, &s_Msg.payload })) {
+        if (!s_Push({ s_Msg.type, false, 0, &s_Msg.payload, s_Msg.tag })) {
             s_Full = true;
             ++m_Stats.unreliableDeferred;
             continue;
@@ -137,6 +157,9 @@ void Connection::Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out) {
 
     // Never more than a few seconds' worth (a link that can't carry what we make).
     while (m_UnreliableOut.size() > 2048) {
+        if (m_UnreliableOut.front().tag.kind)
+            m_LostTags.push_back(m_UnreliableOut.front().tag);
+
         m_UnreliableOut.pop_front();
         ++m_Stats.unreliableDropped;
     }
@@ -156,13 +179,20 @@ void Connection::WritePacket(
     // reconnect stuck; a few joins in a hundred on a link losing 3%). Their sequence numbers start
     // at 0 and a connection times out long before it could have sent 32768 packets.
     s_Writer.U16(m_HasRemoteSeq ? m_RemoteSeq : static_cast<uint16_t>(0x8000));
-    s_Writer.U32(m_HasRemoteSeq ? m_RecvBits : 0);
+    s_Writer.U64(m_HasRemoteSeq ? m_RecvBits : 0);
     s_Writer.U8(static_cast<uint8_t>(p_Messages.size()));
 
     auto& s_Sent = m_SentPackets[s_Seq % m_SentPackets.size()];
+
+    // (One this old never answered for: its tags are not left waiting.)
+    if (s_Sent.valid && !s_Sent.acked && !s_Sent.lost)
+        OnPacketLost(s_Sent);
+
     s_Sent.seq = s_Seq;
     s_Sent.valid = true;
     s_Sent.acked = false;
+    s_Sent.lost = false;
+    s_Sent.tags.clear();
     s_Sent.sendTime = p_Now;
     s_Sent.reliableIds.clear();
 
@@ -174,6 +204,9 @@ void Connection::WritePacket(
             s_Writer.U16(s_Msg.reliableId);
             s_Sent.reliableIds.push_back(s_Msg.reliableId);
         }
+
+        if (s_Msg.tag.kind)
+            s_Sent.tags.push_back(s_Msg.tag);
 
         s_Writer.U16(static_cast<uint16_t>(s_Msg.payload->size()));
         s_Writer.Raw(s_Msg.payload->data(), s_Msg.payload->size());
@@ -208,13 +241,13 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
 
     ByteReader s_Reader(p_Data, p_Size);
     uint16_t s_Magic, s_Seq, s_Ack;
-    uint32_t s_AckBits;
+    uint64_t s_AckBits;
     uint8_t s_Count;
 
     s_Reader.U16(s_Magic);
     s_Reader.U16(s_Seq);
     s_Reader.U16(s_Ack);
-    s_Reader.U32(s_AckBits);
+    s_Reader.U64(s_AckBits);
     s_Reader.U8(s_Count);
 
     // Parse every message before acting on any, so a malformed packet changes nothing.
@@ -280,8 +313,8 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     if (!m_HasRemoteSeq && m_RequireAnswer && !(s_Ack == 0x8000 && s_AckBits == 0)) {
         bool s_Ours = false;
 
-        for (uint32_t i = 0; i <= 32 && !s_Ours; ++i) {
-            if (i > 0 && !(s_AckBits & (1u << (i - 1))))
+        for (uint32_t i = 0; i <= c_AckBits && !s_Ours; ++i) {
+            if (i > 0 && !(s_AckBits & (1ull << (i - 1))))
                 continue;
 
             const uint16_t s_Acked = static_cast<uint16_t>(s_Ack - i);
@@ -310,7 +343,7 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
 
     m_Stats.bytesReceived += p_Size;
     ++m_Stats.packetsReceived;
-    m_LastReceiveTime = p_Now;
+    m_LastReceiveTime = std::max(m_LastReceiveTime, p_Now);
 
     // Track the remote's sequence numbers for our acks, and spot duplicates and stale packets.
     bool s_IsNewest = false;
@@ -327,12 +360,12 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
         const uint16_t s_Shift = static_cast<uint16_t>(s_Seq - m_RemoteSeq);
         CountArrival(s_Shift);
 
-        if (s_Shift > 32)
+        if (s_Shift > c_AckBits)
             m_RecvBits = 0;
-        else if (s_Shift == 32)
-            m_RecvBits = 1u << 31;
+        else if (s_Shift == c_AckBits)
+            m_RecvBits = 1ull << (c_AckBits - 1);
         else
-            m_RecvBits = (m_RecvBits << s_Shift) | (1u << (s_Shift - 1));
+            m_RecvBits = (m_RecvBits << s_Shift) | (1ull << (s_Shift - 1));
 
         m_RemoteSeq = s_Seq;
         s_IsNewest = true;
@@ -340,11 +373,11 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     else {
         const uint16_t s_Diff = static_cast<uint16_t>(m_RemoteSeq - s_Seq);
 
-        if (s_Diff == 0 || s_Diff > 32) {
+        if (s_Diff == 0 || s_Diff > c_AckBits) {
             s_IsDuplicate = true;
         }
         else {
-            const uint32_t s_Bit = 1u << (s_Diff - 1);
+            const uint64_t s_Bit = 1ull << (s_Diff - 1);
 
             if (m_RecvBits & s_Bit)
                 s_IsDuplicate = true;
@@ -379,9 +412,9 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     return true;
 }
 
-void Connection::ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now) {
-    for (uint32_t i = 0; i <= 32; ++i) {
-        if (i > 0 && !(p_AckBits & (1u << (i - 1))))
+void Connection::ProcessAcks(uint16_t p_Ack, uint64_t p_AckBits, double p_Now) {
+    for (uint32_t i = 0; i <= c_AckBits; ++i) {
+        if (i > 0 && !(p_AckBits & (1ull << (i - 1))))
             continue;
 
         const uint16_t s_Seq = static_cast<uint16_t>(p_Ack - i);
@@ -391,12 +424,63 @@ void Connection::ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now) {
             OnPacketAcked(s_Sent, p_Now, i == 0);
     }
 
+    // The packets just behind it the partner still hasn't got: lost. Looked at once each, in order. (Never past
+    // what the ack's bits reach back to: after a long silence of theirs nothing is known about older ones.)
+    // (Only by an ack of a packet we sent: "nothing yet", the first ones, is a number too, and taken for one it
+    // hid every loss until the count had passed it: half of all connections.)
+    const auto& s_Newest = m_SentPackets[p_Ack % m_SentPackets.size()];
+
+    if (const uint16_t s_To = static_cast<uint16_t>(p_Ack - kLostAfter);
+        s_Newest.valid && s_Newest.seq == p_Ack && (!m_HaveLostLooked || SeqGreater(s_To, m_LostLooked))) {
+        uint16_t s_From = m_HaveLostLooked ? static_cast<uint16_t>(m_LostLooked + 1) : static_cast<uint16_t>(p_Ack - c_AckBits);
+
+        if (static_cast<uint16_t>(p_Ack - s_From) > c_AckBits)
+            s_From = static_cast<uint16_t>(p_Ack - c_AckBits);
+
+        // And not before the ones behind it have had the time packets differ by on this line: where each takes its
+        // own, many overtake each other.
+        const double s_Before = s_Newest.sendTime - 0.008 - std::min(m_RttDeviation * 2.0, 0.1);
+        uint16_t s_Looked = static_cast<uint16_t>(s_From - 1);
+
+        for (uint16_t s_Seq = s_From; !SeqGreater(s_Seq, s_To); ++s_Seq) {
+            auto& s_Sent = m_SentPackets[s_Seq % m_SentPackets.size()];
+
+            if (!s_Sent.valid || s_Sent.seq != s_Seq) {
+                s_Looked = s_Seq;
+                continue;
+            }
+
+            if (!s_Sent.acked && s_Sent.sendTime > s_Before)
+                break;
+
+            s_Looked = s_Seq;
+
+            ++m_OutSeen;
+
+            if (!s_Sent.acked && !s_Sent.lost) {
+                ++m_OutLost;
+                ++m_Stats.packetsLost;
+                OnPacketLost(s_Sent);
+            }
+        }
+
+        m_LostLooked = s_Looked;
+        m_HaveLostLooked = true;
+
+        if (m_OutSeen >= 200) {
+            m_Stats.outLossPercent = m_Stats.outLossPercent * 0.6 + 100.0 * m_OutLost / m_OutSeen * 0.4;
+            m_OutSeen = m_OutLost = 0;
+        }
+    }
+
     while (!m_PendingReliable.empty() && m_PendingReliable.front().acked)
         m_PendingReliable.pop_front();
 }
 
 void Connection::OnPacketAcked(SentPacket& p_Packet, double p_Now, bool p_Direct) {
     p_Packet.acked = true;
+    m_ArrivedTags.insert(m_ArrivedTags.end(), p_Packet.tags.begin(), p_Packet.tags.end());
+    p_Packet.tags.clear();
 
     // Every acked packet times the round trip, also those acked only in the bits (up to a send
     // interval late): playback's delay is tuned on this estimate, and timing only the newest acks
@@ -423,6 +507,26 @@ void Connection::OnPacketAcked(SentPacket& p_Packet, double p_Now, bool p_Direct
 
         if (s_Index < m_PendingReliable.size() && m_PendingReliable[s_Index].id == s_Id)
             m_PendingReliable[s_Index].acked = true;
+    }
+}
+
+void Connection::OnPacketLost(SentPacket& p_Packet) {
+    p_Packet.lost = true;
+    m_LostTags.insert(m_LostTags.end(), p_Packet.tags.begin(), p_Packet.tags.end());
+    p_Packet.tags.clear();
+
+    if (p_Packet.reliableIds.empty() || m_PendingReliable.empty())
+        return;
+
+    const uint16_t s_Front = m_PendingReliable.front().id;
+
+    for (const uint16_t s_Id : p_Packet.reliableIds) {
+        const uint16_t s_Index = static_cast<uint16_t>(s_Id - s_Front);
+
+        // (Not one sent again since: that packet may still come.)
+        if (s_Index < m_PendingReliable.size() && m_PendingReliable[s_Index].id == s_Id && !m_PendingReliable[s_Index].acked &&
+            m_PendingReliable[s_Index].lastSent <= p_Packet.sendTime)
+            m_PendingReliable[s_Index].lost = true;
     }
 }
 

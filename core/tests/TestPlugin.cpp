@@ -349,6 +349,7 @@ TEST(Bodies_ManyDragsAndDumps) {
 #include "coop/HeldItems.h"
 
 #include <map>
+#include <random>
 #include <set>
 
 namespace {
@@ -1394,10 +1395,11 @@ TEST(Finds22_CluesAreToldFromSodaCans) {
 
 TEST(Finds22_AnObjectiveIsNeverLeftUnfinishable) {
     using namespace coop;
-    CHECK(AfterGiving(true, false, 0.5) == FindEnd::Wait);
-    CHECK(AfterGiving(true, true, 0.5) == FindEnd::Hide);
-    CHECK(AfterGiving(true, false, 2.5) == FindEnd::Leave); // the game never saw it: ours stays to be taken
-    CHECK(AfterGiving(false, false, 2.5) == FindEnd::Hide);
+    CHECK(AfterGiving(true, false, false, 0.5) == FindEnd::Wait);
+    CHECK(AfterGiving(true, true, false, 0.5) == FindEnd::Hide);
+    CHECK(AfterGiving(true, false, true, 2.5) == FindEnd::Leave); // the game never saw it: ours stays to be taken
+    CHECK(AfterGiving(false, false, true, 2.5) == FindEnd::Hide);
+    CHECK(AfterGiving(false, false, false, 2.5) == FindEnd::Leave); // our 47 got none (sync fix 25): never lost
     CHECK(OneForEach("1066917F-2E04-4C54-B8CB-55CB1DCC2F26"));
     CHECK(!OneForEach("0f901c2c-3bcc-42f8-abc0-1f9b81fcd72f"));
 
@@ -1457,4 +1459,570 @@ TEST(Kills22_NeckSnappedWhileOut) {
     HeldDownState w;
     CHECK(!KilledWhileOut(w, true, true));
     CHECK(!KilledWhileOut(w, false, false)); // woken up: not killed
+}
+
+// ---- 0.15.0 sync fix 23: every clue, things thrown, cases put down, body bags ----------------------------
+#include "coop/Flights.h"
+#include "coop/GameEvents.h"
+#include "coop/LevelNews.h"
+#include "coop/LevelStates.h"
+
+// The names every mission's objectives and challenges wait for: which are for both players.
+TEST(News23_WhichAnnouncementsAreShared) {
+    for (const char* s_Name : { "One_Clue_Found", "Three_Clues_Found", "AllCluesCollected", "ButlerRoomCluesFound", "RebeckaRoomCluesFound", "EmmaGregoryRoomCluesFound",
+             "ZacharyRoomClueFound", "GreenHouseClueFound", "TreasureFound", "KeyPieceFound", "DiskPieceFound", "IntelGatheredEvent", "UncoveredEvidence", "LaptopHacked",
+             "CaseFileAcquired", "BothCasePartsAcquired", "DataGot", "McGuffinGotEvent", "EarpieceObjectiveComplete", "VirusDestroyed", "ConstantSecured", "QRCODE_03",
+             "IdentifyMaelstrom", "Event_DugUp", "BunkerUnlocked", "MilitiaAgendaRevealed", "TokensFound", "C_Tokens_Found", "DIARYFOUND",
+             "Who_Clue_Found", "What_Clue_Found", "When_Clue_Found", "All_Clues_Found_Optional", "FirstPieceFound", "SecretTunnel_Event", "UNLOCK_KEYPAD" })
+        CHECK_MSG(coop::IsLevelNews(s_Name), "%s not shared", s_Name);
+
+    // One player's own, an NPC's, a clock's, or gone wrong.
+    for (const char* s_Name : { "Kill", "ItemPickedUp", "BodyFound", "AccidentBodyFound", "TargetEscaped", "TargetPicked", "StartingSuit", "DiamondsSecured", "Laptop_Destroyed",
+             "BeginTimer", "EndTimer", "exit_gate", "Soders_Dead", "47_Infected", "Guard_FoundItem", "KatanaLost", "FailThis", "Diana_Fail", "Coop_Find", "ArtefactPiecesFound",
+             "LASER_TIMER_ON", "Deactivate_NoBodyFound", "", "x", "Two Clues Found", "Clue\"Found" })
+        CHECK_MSG(!coop::IsLevelNews(s_Name), "%s shared", s_Name);
+
+    CHECK(coop::NewsFamily("One_Clue_Found") == coop::NewsFamily("Two_Clues_Found") && coop::NewsFamily("Three_Clues_Found") == coop::NewsFamily("Two_Clues_Found"));
+    CHECK(coop::NewsFamily("ButlerRoomCluesFound") != coop::NewsFamily("RebeckaRoomCluesFound"));
+}
+
+// Two levels, each counting its own clues ("One_Clue_Found", "Two_Clues_Found"...). Some finds one level counts
+// for both by itself (the find was given, the switch shared), others only the finder's does.
+TEST(News23_BothLevelsEndWithTheSameCount) {
+    static const char* c_Names[] = { "One_Clue_Found", "Two_Clues_Found", "Three_Clues_Found" };
+    std::mt19937 s_Rng(23);
+    int s_Replays = 0;
+
+    for (int s_Run = 0; s_Run < 400; ++s_Run) {
+        coop::LevelNews s_News[2];
+        int s_Counter[2] {}, s_Total[2] {}, s_Steps[2] {};
+        struct Later { double at; int who; std::string text; };
+        std::vector<Later> s_Mail, s_OwnCount;
+        double s_FindAt[3];
+        int s_Who[3];
+        bool s_Alone[3];
+        double t = 5.0;
+
+        for (int i = 0; i < 3; ++i) {
+            s_FindAt[i] = t;
+            t += 7.0 + (s_Rng() % 100) * 0.2;
+            s_Who[i] = s_Rng() % 2;
+            s_Alone[i] = s_Rng() % 3 == 0;
+        }
+
+        const auto s_Announce = [&](int w, const std::string& p_Name, double now) {
+            ++(p_Name == "DataGot" ? s_Steps : s_Total)[w];
+
+            if (s_News[w].OnOwn(p_Name))
+                s_Mail.push_back({ now + 0.02, 1 - w, s_News[w].Text(p_Name) });
+        };
+
+        for (double now = 0.0; now < t + 30.0; now += 0.1) {
+            for (int i = 0; i < 3; ++i) {
+                if (now >= s_FindAt[i]) {
+                    s_FindAt[i] = 1e9;
+                    s_Announce(s_Who[i], c_Names[s_Counter[s_Who[i]]++], now);
+
+                    if (!s_Alone[i])
+                        s_OwnCount.push_back({ now + 0.1 + (s_Rng() % 20) * 0.1, 1 - s_Who[i], "" });
+
+                    if (i == 1)
+                        s_Announce(s_Who[i], "DataGot", now);
+                }
+            }
+
+            for (auto& s_Later : s_OwnCount)
+                if (s_Later.at <= now && s_Later.at > 0.0) {
+                    s_Later.at = -1.0;
+                    s_Announce(s_Later.who, c_Names[s_Counter[s_Later.who]++], now);
+                }
+
+            for (size_t i = 0; i < s_Mail.size(); ++i)
+                if (s_Mail[i].at <= now && s_Mail[i].at > 0.0) {
+                    s_Mail[i].at = -1.0;
+                    CHECK(s_News[s_Mail[i].who].OnPeer(s_Mail[i].text, now));
+                }
+
+            for (int w = 0; w < 2; ++w)
+                for (const auto& s_Due : s_News[w].Take(now)) {
+                    CHECK(!s_Due.giveUp);
+                    ++s_Replays;
+                    s_Announce(w, s_Due.name, now);
+                }
+        }
+
+        CHECK_MSG(s_Total[0] == 3 && s_Total[1] == 3, "run %d: %d and %d clues counted, 3 found", s_Run, s_Total[0], s_Total[1]);
+        CHECK(s_Steps[0] == 1 && s_Steps[1] == 1);
+    }
+
+    CHECK_MSG(s_Replays > 400, "%d", s_Replays);
+}
+
+TEST(News23_LetBeWhenItCannot) {
+    coop::LevelNews s;
+    CHECK(s.OnPeer("2 TreasureFound", 10.0));
+    CHECK(s.Take(12.0).empty()); // ours gets time to count it itself
+    auto a = s.Take(14.1);
+    CHECK(a.size() == 1 && a[0].name == "TreasureFound" && !a[0].giveUp);
+    CHECK(s.Take(14.2).empty());
+    s.OnOwn("TreasureFound"); // that one worked: once more for the second
+    a = s.Take(16.0);
+    CHECK(a.size() == 1 && !a[0].giveUp);
+    CHECK(s.Take(17.6).size() == 1);
+    a = s.Take(19.2);
+    CHECK(a.size() == 1 && a[0].giveUp);
+    CHECK(s.Take(30.0).empty());
+
+    for (const char* s_Bad : { "", "TreasureFound", "0 TreasureFound", "999 TreasureFound", "-1 TreasureFound", "1 Kill", "1  TreasureFound", "1 ContractEnd", "61 TreasureFound" })
+        CHECK_MSG(!s.OnPeer(s_Bad, 40.0), "[%s] taken", s_Bad);
+
+    // Told again to one who comes back.
+    CHECK(s.All().size() == 1 && s.All()[0] == "1 TreasureFound");
+}
+
+// A cigar box out of a grave has no place in the level both games know: the game has to say it was picked
+// up. What our 47 brought along never was.
+TEST(Finds23_FoundInsideSomething) {
+    CHECK(coop::MayBeFind(true, false));
+    CHECK(coop::MayBeFind(false, true));
+    CHECK(!coop::MayBeFind(false, false));
+    CHECK(coop::IsObjectiveItem("9278D474-0511-469A-9004-146D9B8B69FC")); // the Key Collector's
+}
+
+TEST(Items23_CasePutDownGoes) {
+    CHECK(coop::GoesWhenPutDown(coop::JoinHeld("8E2CCFC2-67D9-4AC1-87DB-76E7535CD18D", 17)));
+    CHECK(!coop::GoesWhenPutDown(coop::JoinHeld("6B93848C-8F1D-42EB-816F-BAB61B56D8A5", 6)));
+    CHECK(!coop::GoesWhenPutDown("D3DC2EF7-DA65-4CDF-BF47-771AA5797AE0"));
+    CHECK(!coop::GoesWhenPutDown(""));
+}
+
+// A thing thrown 12 m in 0.9 s, seen by the partner: against how it was (a jump ten times a second).
+TEST(Flights23_SmoothInTheAir) {
+    const auto s_At = [](double t) {
+        coop::Transform x;
+        const double f = std::clamp(t, 0.0, 0.9);
+        x.pos = { static_cast<float>(13.0 * f), 0.f, static_cast<float>(1.5 + 3.0 * f - 4.9 * f * f) };
+        x.rot = coop::Normalize(coop::Quat { std::sin(static_cast<float>(f) * 4.f), 0.f, 0.f, std::cos(static_cast<float>(f) * 4.f) });
+        return x;
+    };
+
+    std::mt19937 s_Rng(5);
+    coop::Flight s_Flight;
+    coop::FlightTold s_Told;
+    std::vector<std::pair<double, std::string>> s_Mail;
+    size_t s_Next = 0;
+    int s_Sent = 0;
+    float s_Worst = 0.f, s_BiggestStep = 0.f;
+    coop::Transform s_Was;
+    bool s_Any = false;
+
+    for (double t = 100.0; t < 103.0; t += 1.0 / 144.0) {
+        if (coop::TellFlight(s_Told, s_At(t - 100.0), t)) {
+            s_Mail.push_back({ t + 0.004 + (s_Rng() % 12) * 0.001, coop::JoinFlight(0x77, static_cast<uint32_t>(t * 1000.0), s_At(t - 100.0)) });
+            ++s_Sent;
+        }
+
+        for (; s_Next < s_Mail.size() && s_Mail[s_Next].first <= t; ++s_Next)
+            coop::ForEachFlight(s_Mail[s_Next].second, [&](uint64_t p_Id, uint32_t p_Ms, const coop::Transform& p_At) {
+                CHECK(p_Id == 0x77);
+                s_Flight.Hear(p_Ms, p_At, t);
+            });
+
+        coop::Transform s_Shown;
+
+        if (!s_Flight.Where(t, s_Shown))
+            continue;
+
+        // Along the real path, a moment behind.
+        float s_Off = 1e9f;
+
+        for (double d = 0.0; d < 0.14; d += 0.002)
+            s_Off = std::min(s_Off, coop::Distance(s_Shown.pos, s_At(t - 100.0 - d).pos));
+
+        s_Worst = std::max(s_Worst, s_Off);
+
+        if (s_Any)
+            s_BiggestStep = std::max(s_BiggestStep, coop::Distance(s_Shown.pos, s_Was.pos));
+
+        s_Was = s_Shown;
+        s_Any = true;
+    }
+
+    CHECK_MSG(s_Worst < 0.05f, "%.3f m off its path", s_Worst);
+    CHECK_MSG(s_BiggestStep < 0.16f, "a step of %.3f m (13 m/s is 0.09 m a frame)", s_BiggestStep); // it was 1.3 m, ten times a second
+    CHECK(coop::Distance(s_Was.pos, s_At(0.9).pos) < 0.02f); // and lands where it landed
+    CHECK_MSG(s_Sent < 35, "%d sent", s_Sent);               // lying still it is not told
+    CHECK(s_Flight.Over(103.0));
+}
+
+TEST(Flights23_TextThereAndBack) {
+    coop::Transform a;
+    a.pos = { -1234.567f, 0.25f, 88.f };
+    a.rot = { 0.f, 0.7071f, 0.f, -0.7071f };
+    int s_Count = 0;
+    const std::string s_One = coop::JoinFlight(6672714803861258242ull, 4294967295u, a);
+    CHECK(s_One.size() * coop::FlightTuning::most + 8 < 900); // fits one message
+    coop::ForEachFlight(s_One + ";" + s_One + ";rubbish;" + s_One, [&](uint64_t p_Id, uint32_t p_Ms, const coop::Transform& p_At) {
+        ++s_Count;
+        CHECK(p_Id == 6672714803861258242ull && p_Ms == 4294967295u && coop::Distance(p_At.pos, a.pos) < 0.01f && coop::AngleBetween(p_At.rot, a.rot) < 0.01f);
+    });
+    CHECK(s_Count == 3);
+
+    for (const char* s_Bad : { "", ";", ";;;", "0 1 1 1 1 0 0 0 1", "5 1 nan 1 1 0 0 0 1", "5 1 1 1 1 0 0 0 0", "5 1 1 1 1 0 0 0", "5 1 1e30 1 1 0 0 0 1", "a b c" })
+        coop::ForEachFlight(s_Bad, [&](uint64_t, uint32_t, const coop::Transform&) { CHECK_MSG(false, "[%s] taken", s_Bad); });
+}
+
+// Guards find a body, bag it and carry it off: told, though our 47 never touched it.
+TEST(Bodies23_CarriedOffByGuards) {
+    BodySim s;
+    s.Wait(10.0);
+    REQUIRE(s.Count(BodyTold::Rest) == 1);
+    s.scan.local = { 60.f, 60.f, 0.f }; // our 47 is elsewhere
+
+    for (int i = 0; i < 100; ++i) {
+        s.scan.xf.pos.x += 0.12f;
+        s.Wait(0.1);
+    }
+
+    CHECK(s.Count(BodyTold::Carried) == 0); // on its way
+    s.Wait(3.0);
+    CHECK_MSG(s.Count(BodyTold::Carried) == 1, "told %zu times", s.Count(BodyTold::Carried));
+    CHECK(std::fabs(s.told.back().xf.pos.x - s.scan.xf.pos.x) < 0.01f && !(s.told.back().flags & ItemFlag_BodyHidden));
+    s.Wait(30.0);
+    CHECK(s.Count(BodyTold::Carried) == 1);
+}
+
+// Pulled to where the partner's lies, or in their hands: that is theirs, never told back.
+TEST(Bodies23_PulledForThePartnerIsNotCarried) {
+    for (const bool s_Hands : { false, true }) {
+        BodySim s;
+        s.Wait(10.0);
+        s.scan.local = { 60.f, 60.f, 0.f };
+        (s_Hands ? s.scan.partnersHands : s.scan.beingPulled) = true;
+
+        for (int i = 0; i < 60; ++i) {
+            s.scan.xf.pos.x += 0.12f;
+            s.Wait(0.1);
+        }
+
+        s.scan.partnersHands = s.scan.beingPulled = false;
+        s.Wait(8.0);
+        CHECK_MSG(s.Count(BodyTold::Carried) == 0 && s.Count(BodyTold::Moved) == 0, "hands %d", s_Hands);
+    }
+}
+
+// The game doesn't mark the quotes of a nickname (Whittleton Creek).
+TEST(Events23_NicknameInQuotes) {
+    std::string s_Name;
+    CHECK(coop::GameEvents::String(R"({"Name":"Kill","Value":{"ActorId":1.0,"ActorName":"Spencer "The Hammer" Green"},"UserId":"0"})", "ActorName", s_Name));
+    CHECK_MSG(s_Name == "Spencer \"The Hammer\" Green", "[%s]", s_Name.c_str());
+    CHECK(coop::GameEvents::String(R"({"ActorName":"Spencer "The Hammer"","X":1})", "ActorName", s_Name) && s_Name == "Spencer \"The Hammer\"");
+    CHECK(coop::GameEvents::String(R"({"ActorName":"Stan Rodgers" , "X":"y"})", "ActorName", s_Name) && s_Name == "Stan Rodgers");
+}
+
+// Every map's challenge items (sync fix 24): which are given, which lie there for each, which are nothing special.
+TEST(Finds24_ChallengeItemsOfEveryMap) {
+    CHECK(std::is_sorted(std::begin(coop::c_ChallengeFinds), std::end(coop::c_ChallengeFinds)));
+    CHECK(std::is_sorted(std::begin(coop::c_ChallengeThings), std::end(coop::c_ChallengeThings)));
+
+    for (const auto& s_List : { std::vector<std::string_view>(std::begin(coop::c_ChallengeFinds), std::end(coop::c_ChallengeFinds)) })
+        for (const auto s_Id : s_List) {
+            std::string s_Upper(s_Id);
+            std::transform(s_Upper.begin(), s_Upper.end(), s_Upper.begin(), [](unsigned char c) { return std::toupper(c); });
+            CHECK(coop::IsRepositoryId(s_Id) && coop::IsMissionFind(s_Upper) && !coop::OneForEach(s_Upper)); // (the game writes them in capitals)
+        }
+
+    for (const auto s_Id : coop::c_ChallengeThings)
+        CHECK(coop::IsRepositoryId(s_Id) && coop::OneForEach(std::string(s_Id)) && !coop::IsMissionFind(std::string(s_Id)));
+
+    CHECK(!coop::IsMissionFind("8b37a3a8-8a20-4262-81c5-0fcd15f4bba9") && !coop::OneForEach("8b37a3a8-8a20-4262-81c5-0fcd15f4bba9")); // rat poison
+    CHECK(coop::OneForEach("1066917F-2E04-4C54-B8CB-55CB1DCC2F26"));
+}
+
+// Sync fix 25: any quest item on any map, by what the game says of it (every line as the user's own logs have it).
+TEST(Finds25_TheGameSaysWhatIsAQuestItem) {
+    const auto s_Says = [](const char* p_Type, const char* p_Traits, const char* p_Reward) {
+        const std::string s_Json = std::string(R"({"Name":"ItemPickedUp","Value":{"InstanceId":"","ItemType":")") + p_Type + R"(","ItemName":"X","OnlineTraits":)" + p_Traits +
+            R"(,"Category":null,"ActionRewardType":")" + p_Reward + R"("},"UserId":"0"})";
+        std::string s_Type, s_Reward;
+        CHECK(coop::GameEvents::String(s_Json, "ItemType", s_Type) && coop::GameEvents::String(s_Json, "ActionRewardType", s_Reward));
+        return coop::SaidToBeQuestItem(s_Type, coop::EventList(s_Json, "OnlineTraits"), s_Reward);
+    };
+
+    CHECK(s_Says("eOther_GenericPickup", R"(["NONE"])", "AR_None"));   // Lawsuit Documents, A Letter From Janus
+    CHECK(s_Says("Unrecognized Item type", R"(["NONE"])", "AR_None")); // Burner Phone
+    CHECK(s_Says("CC_Brick", R"(["melee_nonlethal"])", "AR_QuestItem"));
+    CHECK(s_Says("X", "[]", "AR_Key") && s_Says("X", "[]", "AR_Keycard"));
+    CHECK(!s_Says("Detonator", R"(["distraction"])", "AR_None"));      // coin
+    CHECK(!s_Says("CC_BaseballBat", R"(["melee_nonlethal","throw_nonlethal_deprecated"])", "AR_None")); // shovel
+    CHECK(!s_Says("Unrecognized Item type", R"(["case"])", "AR_None")); // briefcase
+    CHECK(!s_Says("CC_Bottle", R"(["poison","consumable_poison"])", "AR_None"));
+    CHECK(!s_Says("Gun_HardBaller_01", R"(["pistol"])", "AR_None") && !s_Says("Rifle_HK416", R"(["assaultrifle"])", "AR_None"));
+    CHECK(!s_Says("eCC_Brick", "[]", "AR_None") && coop::EventList("{}", "OnlineTraits").empty());
+}
+
+TEST(Finds25_ByItsOwnSettings) {
+    coop::ItemFacts f;
+    f.reward = 1;
+    CHECK(!coop::QuestByFacts(f)); // not known: another build of the game
+    f.known = true;
+    CHECK(coop::QuestByFacts(f));
+    f.reward = 0;
+    CHECK(!coop::QuestByFacts(f));
+    f.questStorage = true;
+    CHECK(coop::QuestByFacts(f) && !coop::TooBigToGive(f));
+    f.small = false;
+    CHECK(!coop::TooBigToGive(f)); // a rolled up painting: the game keeps it in the quest storage all the same
+    f.questStorage = false;
+    CHECK(coop::TooBigToGive(f));  // a wreath of flowers, a rifle an objective names
+    f.known = false;
+    CHECK(!coop::TooBigToGive(f));
+}
+
+TEST(Finds25_NeverSeenInThePocket) {
+    const std::string s_Phone = "678CD6BF-5DAA-46D4-9962-6C7DDD9C2720", s_Card = "3882a95e-99a0-409e-87b1-74d320463347";
+    coop::QuestPicks q;
+    q.Picked(s_Phone, 10.0);
+    CHECK(!q.Take(s_Card, 10.0));
+    CHECK(q.Take(coop::LowerId(s_Phone), 10.1) && !q.Take(s_Phone, 10.1)); // the usual way, once
+    CHECK(q.Overdue(20.0).empty());
+
+    q.Picked(s_Card, 30.0); // straight into the mission's own store
+    CHECK(q.Overdue(30.5).empty());
+    const auto s_Late = q.Overdue(31.3);
+    CHECK(s_Late.size() == 1 && s_Late[0] == s_Card);
+    CHECK(q.Overdue(40.0).empty());
+
+    q.Picked(s_Card, 50.0); // our own again, dropped a moment before
+    q.NoFind(s_Card, 50.1);
+    CHECK(q.Overdue(55.0).empty());
+    q.Picked("1066917f-2e04-4c54-b8cb-55cb1dcc2f26", 60.0); // a shovel: one for each
+    q.Picked("rubbish", 60.0);
+    CHECK(q.Overdue(65.0).empty());
+}
+
+TEST(Script25_LateOnesHaveOneNameInBothGames) {
+    const std::vector<uint64_t> s_Lever { 0x1122, 0x3344, 0x5566 };
+    const uint64_t s_A = coop::LateActionKey(s_Lever, 12.34f, -56.78f, 9.1f);
+    CHECK(s_A != 0 && s_A == coop::LateActionKey(s_Lever, 12.34f, -56.78f, 9.1f));
+    CHECK(s_A != coop::LateActionKey(s_Lever, 13.34f, -56.78f, 9.1f)); // the same lever elsewhere
+    CHECK(s_A != coop::LateActionKey({ 0x1122, 0x3344 }, 12.34f, -56.78f, 9.1f));
+    CHECK(s_A != coop::LateActionKey({ 0x3344, 0x1122, 0x5566 }, 12.34f, -56.78f, 9.1f));
+    CHECK(coop::LateActionKey({}, 1.f, 2.f, 3.f) == 0 && coop::LateActionKey(s_Lever, NAN, 2.f, 3.f) == 0);
+}
+
+// Every map's own items, as read out of the level files (sync fix 25).
+TEST(Finds25_EveryMapsItems) {
+    CHECK(std::is_sorted(std::begin(coop::c_MapFinds), std::end(coop::c_MapFinds)) && std::is_sorted(std::begin(coop::c_MapThings), std::end(coop::c_MapThings)));
+    CHECK(std::size(coop::c_MapFinds) > 450 && std::size(coop::c_MapThings) > 25);
+
+    for (const auto s_Id : coop::c_MapFinds)
+        CHECK_MSG(coop::IsRepositoryId(s_Id) && coop::IsMissionFind(std::string(s_Id)) && !coop::OneForEach(std::string(s_Id)), "%s", std::string(s_Id).c_str());
+
+    for (const auto s_Id : coop::c_MapThings)
+        CHECK_MSG(coop::IsRepositoryId(s_Id) && coop::OneForEach(std::string(s_Id)) && !coop::IsMissionFind(std::string(s_Id)), "%s", std::string(s_Id).c_str());
+
+    // What went wrong in Whittleton Creek, a few from other maps, and things that stay ordinary.
+    for (const char* s_Id : { "0F901C2C-3BCC-42F8-ABC0-1F9B81FCD72F", "79FC044C-E3CC-4F92-8402-394A1699D4C3", "D41BF28A-67BB-4CE9-980D-301237F7C272" })
+        CHECK(coop::IsMissionFind(s_Id)); // the cigar box, Janus' letter, the lawsuit documents
+
+    CHECK(!coop::IsMissionFind("8e2ccfc2-67d9-4ac1-87db-76e7535cd18d") && !coop::OneForEach("8e2ccfc2-67d9-4ac1-87db-76e7535cd18d")); // the briefcase
+    CHECK(!coop::IsMissionFind("dda002e9-02b1-4208-82a5-cf059f3c79cf") && !coop::IsMissionFind("6b93848c-8f1d-42eb-816f-bab61b56d8a5"));   // coin, rifle
+}
+
+// A safe opened with its code, a terminal used: open in both games, told once, never back and forth.
+TEST(States25_KeypadsAndTerminals) {
+    for (size_t i = 1; i < std::size(coop::c_LevelStates); ++i)
+        CHECK(coop::c_LevelStates[i - 1].watch < coop::c_LevelStates[i].watch);
+
+    for (const auto& s_Row : coop::c_LevelStates)
+        CHECK(s_Row.act != 0 && coop::FindLevelState(s_Row.watch) == &s_Row && coop::ActsForLevelState(s_Row.act) == (s_Row.act != s_Row.watch));
+
+    CHECK(!coop::FindLevelState(0) && !coop::FindLevelState(0x1234) && !coop::ActsForLevelState(0x1234));
+
+    coop::LevelStateSeen a, b;
+    CHECK(!coop::PeerLevelState(b)); // not looked at yet
+    CHECK(!coop::WatchLevelState(a, false) && !coop::WatchLevelState(b, false));
+    CHECK(coop::WatchLevelState(a, true) && !coop::WatchLevelState(a, true)); // the code typed in game a: told once
+    CHECK(coop::PeerLevelState(b) && !coop::PeerLevelState(b));               // and done in game b, once
+    CHECK(!coop::WatchLevelState(b, true) && !b.told);                        // which isn't told back
+    CHECK(!coop::PeerLevelState(a));                                          // open already
+
+    coop::LevelStateSeen c; // open from the start: nothing to tell
+    CHECK(!coop::WatchLevelState(c, true) && !coop::WatchLevelState(c, true) && !c.told);
+}
+
+// ---- Sync fix 26: guns and gadgets ------------------------------------------------------------------------
+#include "coop/ItemPins.h"
+#include "coop/Shots.h"
+
+TEST(Shots26_ToldAndRead) {
+    std::vector<coop::Shot> s_Shots { { 0, { 1.5f, -2.25f, 3.f }, true }, { 0x105b5b884721c5d1ull, { -120.5f, 44.f, 0.5f }, false } };
+    const auto s_Read = coop::SplitShots(coop::JoinShots(s_Shots));
+    REQUIRE(s_Read.size() == 2);
+    CHECK(s_Read[0].who == 0 && s_Read[0].bullet && coop::Distance(s_Read[0].at, s_Shots[0].at) < 0.02f);
+    CHECK(s_Read[1].who == 0x105b5b884721c5d1ull && !s_Read[1].bullet && coop::Distance(s_Read[1].at, s_Shots[1].at) < 0.02f);
+
+    // Garbage: nothing of it.
+    for (const char* s_Bad : { "", ";", "x", "0 1 2 3", "0 nan 2 3 1", "0 1e30 2 3 1", "0 inf 2 3 1", ";;;;", "-" })
+        CHECK_MSG(coop::SplitShots(s_Bad).empty(), "'%s'", s_Bad);
+
+    CHECK(coop::SplitShots("rubbish;0 1 2 3 1").size() == 1);
+    CHECK(coop::SplitShots(std::string(5000, '1')).empty());
+    std::string s_Long;
+
+    while (s_Long.size() < 1200)
+        s_Long += "0 1 2 3 1;";
+
+    CHECK(coop::SplitShots(s_Long).empty()); // longer than any we send
+
+    // A minigun's worth: the newest of them, and never too long a message.
+    std::vector<coop::Shot> s_Many;
+
+    for (int i = 0; i < 100; ++i)
+        s_Many.push_back({ 0xFFFFFFFFFFFFFFFFull, { static_cast<float>(i), -99999.99f, -99999.99f }, true });
+
+    const std::string s_Text = coop::JoinShots(s_Many);
+    const auto s_Newest = coop::SplitShots(s_Text);
+    CHECK(s_Text.size() < kMaxEventJson && s_Newest.size() == coop::ShotTuning::atOnce && s_Newest.back().at.x == 99.f);
+}
+
+// Test version: shots that end in an NPC say in whom and where.
+TEST(ShotsTest_InWhomAndWhere) {
+    coop::Shot s_Shot { 0, { 10.f, 20.f, 1.5f }, false };
+    s_Shot.hit = 0x105b5b884721c5d1ull;
+    s_Shot.spot = { 0.1f, -0.2f, 1.45f };
+    const auto s_Read = coop::SplitShots(coop::JoinShots({ s_Shot, { 0, { 1.f, 2.f, 3.f }, true } }));
+    REQUIRE(s_Read.size() == 2);
+    CHECK(s_Read[0].hit == s_Shot.hit && !s_Read[0].bullet && coop::Distance(s_Read[0].spot, s_Shot.spot) < 0.02f);
+    CHECK(!s_Read[1].hit && s_Read[1].bullet);
+
+    // A spot that is on nobody, or half a message: seen and heard, nothing more.
+    for (const char* s_Bad : { "0 1 2 3 2 77 9 0 1", "0 1 2 3 2 77 0 0 nan", "0 1 2 3 2 77 0 0", "0 1 2 3 2", "0 1 2 3 2 77 0 0 9" }) {
+        const auto s_One = coop::SplitShots(s_Bad);
+        CHECK_MSG(s_One.size() == 1 && !s_One[0].hit && !s_One[0].bullet, "'%s'", s_Bad);
+    }
+
+    // The longest there can be still fits.
+    std::vector<coop::Shot> s_Many(30, s_Shot);
+
+    for (auto& s_One : s_Many) {
+        s_One.who = s_One.hit = 0xFFFFFFFFFFFFFFFFull;
+        s_One.at = { -99999.99f, -99999.99f, -99999.99f };
+        s_One.spot = { -2.49f, -2.49f, -0.99f };
+    }
+
+    const std::string s_Text = coop::JoinShots(s_Many);
+    CHECK(s_Text.size() < kMaxEventJson && coop::SplitShots(s_Text).size() == coop::ShotTuning::atOnce);
+}
+
+TEST(Shots26_NoMoreThanTheLinkTakes) {
+    coop::ShotBatch s_Batch;
+    int s_Messages = 0;
+    size_t s_Told = 0;
+
+    for (int i = 0; i < 600; ++i) { // 10 s at 60 frames, a shot in each
+        s_Batch.Add({ 0, { static_cast<float>(i), 0.f, 0.f }, true });
+
+        if (const std::string s_Text = s_Batch.Due(i / 60.0); !s_Text.empty()) {
+            ++s_Messages;
+            s_Told += coop::SplitShots(s_Text).size();
+        }
+    }
+
+    CHECK(s_Messages <= 335 && s_Told >= 595);
+    CHECK(s_Batch.Due(20.0).size() || s_Batch.Due(20.1).empty());
+}
+
+TEST(Shots26_WhoIsInTheWay) {
+    const coop::Vec3 s_Gun { 0.f, 0.f, 1.4f };
+    // Head, chest, feet; a miss by half a metre; behind the gun; behind the wall it ends in.
+    CHECK(std::fabs(coop::ThroughBody(s_Gun, { 20.f, 0.f, 1.4f }, { 10.f, 0.f, 0.f }) - 10.f) < 0.3f);
+    CHECK(coop::ThroughBody(s_Gun, { 20.f, 0.f, -1.f }, { 10.f, 0.f, 0.f }) > 0.f);
+    CHECK(coop::ThroughBody(s_Gun, { 20.f, 0.f, 1.4f }, { 10.f, 0.6f, 0.f }) < 0.f);
+    CHECK(coop::ThroughBody(s_Gun, { 20.f, 0.f, 1.4f }, { -2.f, 0.f, 0.f }) < 0.f);
+    CHECK(coop::ThroughBody(s_Gun, { 8.f, 0.f, 1.4f }, { 10.f, 0.f, 0.f }) < 0.f);
+    CHECK(coop::ThroughBody(s_Gun, { 9.8f, 0.f, 1.4f }, { 10.f, 0.f, 0.f }) > 9.f); // it ended on his jacket
+    CHECK(coop::ThroughBody(s_Gun, { 20.f, 0.f, 1.4f }, { 10.f, 0.f, -4.f }) < 0.f); // on the floor below
+}
+
+TEST(Shots26_BombsOfThePartner) {
+    const std::vector<coop::Blast> s_Blasts { { { 10.f, 0.f, 0.f }, 5.0 } };
+    CHECK(coop::InBlast(s_Blasts, { 20.f, 0.f, 0.f }, 4.9) && !coop::InBlast(s_Blasts, { 20.f, 0.f, 0.f }, 5.0));
+    CHECK(!coop::InBlast(s_Blasts, { 40.f, 0.f, 0.f }, 4.0) && !coop::InBlast({}, { 10.f, 0.f, 0.f }, 4.0));
+}
+
+TEST(Guns26_DrawnAndPutAway) {
+    coop::GunSeen a, b;
+    CHECK(!coop::WatchGun(a, false) && !a.told);                             // never drawn: no news
+    CHECK(coop::WatchGun(a, true) && !coop::WatchGun(a, true) && a.told);    // once
+    CHECK(coop::WatchGun(a, false) && !coop::WatchGun(a, false));
+    CHECK(coop::WatchGun(b, true));                                          // out when first looked at
+}
+
+TEST(Items26_EveryGadgetHasItsTrigger) {
+    CHECK(std::size(coop::c_ItemTriggers) > 150 && std::size(coop::c_FragileItems) > 40);
+
+    for (size_t i = 0; i < std::size(coop::c_ItemTriggers); ++i) {
+        const auto& s_Row = coop::c_ItemTriggers[i];
+        CHECK(coop::FindItemTrigger(s_Row.watch, s_Row.pin) == &s_Row);
+        CHECK(coop::IsTriggerPart(s_Row.watch) && coop::IsItemPart(s_Row.watch) && coop::IsItemPart(s_Row.act));
+        CHECK(s_Row.actPin < std::size(coop::c_TriggerPins) && s_Row.act != 0);
+
+        if (i)
+            CHECK(coop::c_ItemTriggers[i - 1].watch < s_Row.watch || (coop::c_ItemTriggers[i - 1].watch == s_Row.watch && coop::c_ItemTriggers[i - 1].pin < s_Row.pin));
+    }
+
+    CHECK(!coop::FindItemTrigger(1, 2) && !coop::IsTriggerPart(coop::c_ItemKey) && !coop::IsItemPart(coop::c_ItemKey));
+    CHECK(std::is_sorted(std::begin(coop::c_FragileItems), std::end(coop::c_FragileItems)) && std::is_sorted(std::begin(coop::c_SpilledItems), std::end(coop::c_SpilledItems)));
+
+    for (const auto s_Id : coop::c_FragileItems)
+        CHECK(coop::IsRepositoryId(s_Id) && coop::IsFragile(s_Id));
+
+    for (const auto s_Id : coop::c_SpilledItems)
+        CHECK(coop::IsRepositoryId(s_Id) && coop::IsSpilled(s_Id) && !coop::IsFragile(s_Id));
+
+    CHECK(!coop::IsFragile("") && !coop::IsSpilled("6b93848c-8f1d-42eb-816f-bab61b56d8a5"));
+}
+
+TEST(Items26_PartsHaveTheirNamesBothWays) {
+    for (const uint64_t s_In : { uint64_t { 1 }, uint64_t { 0xFEDCBA9876543210ull }, uint64_t { 0 } })
+        for (const uint64_t s_Id : { uint64_t { 0x2C761CCE6714B2EDull }, uint64_t { 7 } })
+            CHECK(coop::PartParent(coop::PartKey(s_In, s_Id), s_Id) == s_In);
+}
+
+TEST(Items26_WordsAreOnlyThoseThatAreShared) {
+    CHECK(coop::PinId("Started") == 0x7b2baf46u && coop::PinId("Completed") == 0xb809decdu);
+    CHECK(coop::c_IntoCasePin == 0x858f503du && coop::c_OutOfCasePin == 0x1ca30035u && coop::PinId("ThrowImpact") == 0xede688bdu); // as in the game's own list
+    const auto& s_Row = coop::c_ItemTriggers[5];
+    coop::ItemWord s_Out;
+    REQUIRE(coop::SplitItemWord(coop::JoinItemWord({ 0xABCDEF0123456789ull, s_Row.watch, s_Row.pin }), s_Out));
+    CHECK(s_Out.item == 0xABCDEF0123456789ull && s_Out.part == s_Row.watch && s_Out.pin == s_Row.pin);
+    REQUIRE(coop::SplitItemWord(coop::JoinItemWord({ 5, coop::c_ItemKey, coop::PinId("ThrowImpact") }), s_Out));
+    CHECK(s_Out.item == 5 && s_Out.part == coop::c_ItemKey);
+
+    // Anything else an item could be told to do: refused.
+    CHECK(!coop::SplitItemWord(coop::JoinItemWord({ 5, coop::c_ItemKey, coop::PinId("ImpactBack") }), s_Out));
+    CHECK(!coop::SplitItemWord(coop::JoinItemWord({ 5, coop::c_ItemKey, coop::PinId("Destroy") }), s_Out));
+    CHECK(!coop::SplitItemWord(coop::JoinItemWord({ 5, s_Row.watch, s_Row.pin + 1 }), s_Out));
+    CHECK(!coop::SplitItemWord(coop::JoinItemWord({ 0, s_Row.watch, s_Row.pin }), s_Out));
+    CHECK(!coop::SplitItemWord("", s_Out) && !coop::SplitItemWord("1 2", s_Out) && !coop::SplitItemWord(std::string(200, '9'), s_Out));
+}
+
+// A bomb goes off in game a, the word gets to b, whose own bomb goes off and says so too: once in each.
+TEST(Items26_OnceInEachGame) {
+    coop::ItemWords a, b;
+    const coop::ItemWord s_Bomb { 77, coop::c_ItemTriggers[0].watch, coop::c_ItemTriggers[0].pin };
+    CHECK(a.Fresh(s_Bomb, 10.0));
+    CHECK(b.Fresh(s_Bomb, 10.1) && !b.Fresh(s_Bomb, 10.6)); // done there, and its own echo a fuse later
+    CHECK(!a.Fresh(s_Bomb, 10.7));                          // even if that came back
+
+    // A coin thrown again and again, two coins at once.
+    const coop::ItemWord s_Coin { 78, coop::c_ItemKey, coop::PinId("ThrowImpact") }, s_Other { 79, coop::c_ItemKey, coop::PinId("ThrowImpact") };
+    CHECK(a.Fresh(s_Coin, 11.0) && a.Fresh(s_Other, 11.0) && !a.Fresh(s_Coin, 11.1) && a.Fresh(s_Coin, 11.5));
+
+    for (int i = 0; i < 3000; ++i)
+        a.Fresh({ static_cast<uint64_t>(1000 + i), coop::c_ItemKey, 1 }, 12.0 + i * 0.1);
+
+    CHECK(a.Fresh(s_Bomb, 400.0));
 }

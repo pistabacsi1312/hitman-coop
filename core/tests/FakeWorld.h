@@ -98,8 +98,67 @@ public:
         if (!inScene)
             return;
 
-        for (const auto& [s_Id, s_Npc] : npcs)
+        for (const auto& [s_Id, s_Npc] : npcs) {
             p_Out.push_back(s_Npc);
+
+            // The game's own eyes (see StepEyes): told to the session only when the world can tell.
+            if (eyes) {
+                const auto s_It = noticed.find(s_Id);
+                p_Out.back().noticed = s_It == noticed.end() ? uint8_t(0) : static_cast<uint8_t>(s_It->second.first * 100.f);
+                p_Out.back().seesUs = s_It != noticed.end() && s_It->second.second;
+            }
+        }
+    }
+
+    // How the game's own NPCs notice its 47, with the numbers of the game's files (HITMAN 3's shared sensor and
+    // vision settings), for every NPC, a puppet too: far ahead within 30 degrees either side up to 25 m, all round
+    // the front (95 degrees) up to 8 m, touching distance behind; one in ten knows 47's disguise is false (up to
+    // 15 m). Full after 0.2 s at 5 m, 1 s at 10, 5 s at 25 for one trespassing; twice as fast in a fight; gone in 0.5 s.
+    bool eyes = false;
+    std::map<uint64_t, std::pair<float, bool>> noticed;
+
+    static float Curve(float p_At, std::initializer_list<std::pair<float, float>> p_Points) {
+        std::pair<float, float> s_Last { 0.f, 0.f };
+
+        for (const auto& s_Point : p_Points) {
+            if (p_At <= s_Point.first)
+                return s_Last.second + (s_Point.second - s_Last.second) * (p_At - s_Last.first) / std::max(0.01f, s_Point.first - s_Last.first);
+
+            s_Last = s_Point;
+        }
+
+        return -1.f; // beyond the last: never
+    }
+
+    void StepEyes(float p_Dt, const coop::MsgPlayerState& p_Player) {
+        const bool s_Fight = p_Player.threat != coop::Threat_Calm;
+
+        for (const auto& [s_Id, s_Npc] : npcs) {
+            auto& [s_Much, s_Sees] = noticed[s_Id];
+            const coop::Vec3 s_To = player.pos - s_Npc.xf.pos;
+            const float s_Dist = coop::Length(s_To);
+            s_Sees = false;
+
+            // (Further and wider for one that is alert: 35 m, 60 degrees.)
+            if (s_Npc.Alive() && !(s_Npc.flags & coop::NpcFlag_Pacified) && s_Dist <= (s_Fight ? 35.f : 25.f)) {
+                // Its -Y, as in the game.
+                const coop::Quat& q = s_Npc.xf.rot;
+                const coop::Vec3 s_Facing { -2.f * (q.x * q.y - q.w * q.z), -(1.f - 2.f * (q.x * q.x + q.z * q.z)), -2.f * (q.y * q.z + q.w * q.x) };
+                const float s_Cos = s_Dist > 0.01f ? coop::Dot(s_Facing, s_To) / s_Dist : 1.f;
+                s_Sees = (s_Dist < 1.2f || (s_Dist <= 8.f && s_Cos >= -0.087f) || s_Cos >= (s_Fight ? 0.5f : 0.866f)) && LineOfSight(s_Npc.xf.pos, player.pos);
+            }
+
+            float s_Time = -1.f;
+
+            if (s_Sees && s_Fight)
+                s_Time = Curve(s_Dist, { { 5.f, 0.1f }, { 10.f, 0.5f }, { 15.f, 1.f }, { 20.f, 1.5f }, { 50.f, 2.f } });
+            else if (s_Sees && (p_Player.flags & coop::PlayerFlag_Trespassing))
+                s_Time = Curve(s_Dist, { { 5.f, 0.2f }, { 10.f, 1.f }, { 15.f, 2.f }, { 20.f, 3.5f }, { 25.f, 5.f } });
+            else if (s_Sees && s_Id % 10 == 3)
+                s_Time = Curve(s_Dist, { { 5.f, 0.5f }, { 8.f, 5.f }, { 15.f, 8.f } });
+
+            s_Much = std::clamp(s_Much + (s_Time >= 0.f ? p_Dt / std::max(0.05f, s_Time) : -p_Dt / 0.5f), 0.f, 1.f);
+        }
     }
 
     void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf) override {
@@ -152,6 +211,8 @@ public:
     // NPCs the game gave no Kill event for here (a puppet that only reads as dead).
     std::unordered_set<uint64_t> noKillEvent;
     bool KilledHere(uint64_t p_Id) const override { return !noKillEvent.count(p_Id); }
+    std::unordered_set<uint64_t> provenKills; // the game's Kill event named this very NPC
+    bool KillProven(uint64_t p_Id) const override { return provenKills.count(p_Id) != 0; }
     // Walls everywhere: no NPC sees our player (beyond SessionConfig::sightNear).
     bool blind = false;
     // Rooms: walls between half of the world's 12 m squares.

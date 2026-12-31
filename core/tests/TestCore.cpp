@@ -1,12 +1,19 @@
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <map>
 #include <random>
 
 #include "SimNetwork.h"
 #include "TestFramework.h"
+#include "coop/CodeSearch.h"
 #include "coop/Connection.h"
+#include "coop/FramePace.h"
 #include "coop/Interpolation.h"
+#include "coop/LinkGrade.h"
+#include "coop/LiveSocket.h"
+#include "coop/PoseMath.h"
 #include "coop/Protocol.h"
 
 using namespace coop;
@@ -89,11 +96,11 @@ TEST(Protocol_RoundTripAll) {
     {
         MsgAvatarState m, o;
         m.epoch = 3;
-        m.timeMs = 99;
+        m.stamp = 99;
         m.xf.pos = { 1.5f, -2.25f, 30.f };
         m.xf.rot = Normalize({ 0.1f, 0.7f, -0.2f, 0.6f });
         CHECK(Decode(Encode(m), o));
-        CHECK(o.epoch == 3 && o.timeMs == 99);
+        CHECK(o.epoch == 3 && o.stamp == 99);
         CHECK(Distance(o.xf.pos, m.xf.pos) < 1e-6f);
         CHECK(AngleBetween(o.xf.rot, m.xf.rot) < 0.001f);
     }
@@ -233,7 +240,7 @@ TEST(Protocol_PoseFitsAndRoundTrips) {
     std::uniform_real_distribution<float> s_Dist(-1.f, 1.f);
     MsgPose m, o;
     m.epoch = 9;
-    m.timeMs = 1234;
+    m.stamp = 1234;
     m.pose.rootPos = { 0.f, 0.f, 0.02f };
     m.pose.pelvisPos = { 0.01f, -0.03f, 0.95f };
 
@@ -243,7 +250,7 @@ TEST(Protocol_PoseFitsAndRoundTrips) {
     const auto s_Bytes = Encode(m);
     CHECK_MSG(s_Bytes.size() <= kMaxMessageSize, "%zu bytes", s_Bytes.size());
     REQUIRE(Decode(s_Bytes, o));
-    CHECK(o.epoch == 9 && o.timeMs == 1234 && o.pose.rotations.size() == 231);
+    CHECK(o.epoch == 9 && o.stamp == 1234 && o.pose.rotations.size() == 231);
     CHECK(Distance(o.pose.pelvisPos, m.pose.pelvisPos) < 1e-6f);
 
     float s_Worst = 0.f;
@@ -274,7 +281,7 @@ TEST(Protocol_NpcClaimRoundTripsAndRejectsNoId) {
 TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
     MsgNpcPose m, o;
     m.epoch = 3;
-    m.timeMs = 1234;
+    m.stamp = 1234;
     m.id = 0xfeedfacecafebeefull;
     m.full = true;
     m.boneCount = 231;
@@ -296,7 +303,7 @@ TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
     // Three bones changed: a small message, laid over the whole one.
     MsgNpcPose c;
     c.epoch = 3;
-    c.timeMs = 1300;
+    c.stamp = 1300;
     c.id = m.id;
     c.full = false;
     c.boneCount = 231;
@@ -334,7 +341,7 @@ TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
 TEST(Protocol_VictimPoseFitsAndRoundTrips) {
     MsgVictimPose m, o;
     m.body.epoch = 4;
-    m.body.timeMs = 77;
+    m.body.stamp = 77;
     m.body.pose.rotations.assign(231, Quat {});
     m.id = 0x1234567890abcdefull;
     m.xf.pos = { 3.f, -2.f, 1.f };
@@ -1072,4 +1079,760 @@ TEST(Connection_TakesNoPacketAnsweringNumbersItNeverSent) {
     bool s_Ready = false;
     while (s_Host.PopMessage(s_Msg)) s_Ready |= s_Msg.type == MsgType::SceneReady;
     CHECK(s_Ready);
+}
+
+// ---- 0.15.0 sync fix 29: the line between the two games --------------------------------------------------
+
+// Finding code: the same places as looking at every byte, whatever the pattern and wherever it lies.
+TEST(Search29_FindsWhatAPlainSearchFinds) {
+    std::mt19937 s_Rng(2901);
+    std::vector<uint8_t> s_Code(6000);
+    // (Few different bytes: many near misses.)
+    static constexpr uint8_t c_Bytes[] = { 0x48, 0x8B, 0x05, 0xE8, 0xC3, 0x00, 0x74 };
+    int s_Found = 0;
+
+    for (int s_Round = 0; s_Round < 60; ++s_Round) {
+        for (auto& b : s_Code)
+            b = c_Bytes[s_Rng() % std::size(c_Bytes)];
+
+        const size_t s_Size = 1 + s_Rng() % 40;
+        std::string s_Text;
+        std::vector<int> s_Plain;
+
+        // Half of them taken from the code itself, from anywhere up to its very last byte.
+        const size_t s_From = s_Round % 4 == 0 ? s_Code.size() - s_Size : s_Rng() % (s_Code.size() - s_Size);
+
+        for (size_t i = 0; i < s_Size; ++i) {
+            const bool s_Any = s_Rng() % 4 == 0;
+            const int s_Byte = s_Round % 2 ? c_Bytes[s_Rng() % std::size(c_Bytes)] : s_Code[s_From + i];
+            char s_Hex[8];
+            std::snprintf(s_Hex, sizeof(s_Hex), s_Any ? "? " : "%02X ", s_Byte);
+            s_Text += s_Hex;
+            s_Plain.push_back(s_Any ? -1 : s_Byte);
+        }
+
+        const CodePattern s_Pattern(s_Text.c_str());
+        CHECK(s_Pattern.Size() == s_Size);
+
+        for (size_t s_Start = 0; s_Start + s_Size <= s_Code.size();) {
+            ptrdiff_t s_Want = -1;
+
+            for (size_t i = s_Start; i + s_Size <= s_Code.size() && s_Want < 0; ++i) {
+                bool s_Fits = true;
+
+                for (size_t k = 0; k < s_Size && s_Fits; ++k)
+                    s_Fits = s_Plain[k] < 0 || s_Code[i + k] == s_Plain[k];
+
+                if (s_Fits)
+                    s_Want = static_cast<ptrdiff_t>(i);
+            }
+
+            const ptrdiff_t s_Got = s_Pattern.FirstIn(s_Code.data(), s_Code.size(), s_Start);
+            REQUIRE(s_Got == s_Want);
+
+            if (s_Got < 0)
+                break;
+
+            ++s_Found;
+            s_Start = static_cast<size_t>(s_Got) + 1 + (s_Size < 5 ? 97 : 0);
+        }
+    }
+
+    CHECK(s_Found > 100);
+    // Longer than all there is; nothing at all.
+    const uint8_t s_Two[] = { 1, 2 };
+    CHECK(CodePattern("01 02 03").FirstIn(s_Two, 2) == -1);
+    CHECK(CodePattern("01 02").FirstIn(s_Two, 2) == 0);
+    CHECK(CodePattern("").FirstIn(s_Two, 2) == -1);
+}
+
+TEST(Pose29_FourAtATimeIsTheSame) {
+    std::mt19937 s_Rng(2902);
+    std::uniform_real_distribution<float> s_Dist(-1.f, 1.f);
+    const auto Any = [&] { return Normalize(Quat { s_Dist(s_Rng), s_Dist(s_Rng), s_Dist(s_Rng), s_Dist(s_Rng) }); };
+    std::vector<Quat> a, b, s_Out(231);
+
+    for (int i = 0; i < 231; ++i) {
+        a.push_back(Any());
+        b.push_back(i % 5 == 0 ? Quat { -a[i].x, -a[i].y, -a[i].z, -a[i].w } : Any());
+    }
+
+    // (Opposite each other: no way between them to speak of, but still a rotation.)
+    a[7] = { 0.f, 0.f, 0.f, 1.f };
+    b[7] = { 0.f, 0.f, 0.f, 0.f };
+
+    for (const float t : { 0.f, 0.3f, 0.5f, 1.f }) {
+        NlerpAll(a.data(), b.data(), s_Out.data(), a.size(), t);
+
+        for (size_t i = 0; i < a.size(); ++i) {
+            CHECK_MSG(i == 7 || AngleBetween(s_Out[i], Nlerp(a[i], b[i], t)) < 0.002f, "bone %zu at %.1f", i, t);
+            CHECK(std::fabs(Dot(s_Out[i], s_Out[i]) - 1.f) < 0.001f);
+        }
+    }
+
+    // Which bones turned: those turned by more than the least, no others.
+    std::vector<Quat> s_Now = a;
+    // (Turned about X first: q * (sin, 0, 0, cos).)
+    const auto Turned = [](const Quat& q, float p_Angle) {
+        const float s = std::sin(p_Angle * 0.5f), c = std::cos(p_Angle * 0.5f);
+        return Normalize(Quat { q.x * c + q.w * s, q.y * c + q.z * s, q.z * c - q.y * s, q.w * c - q.x * s });
+    };
+    const float s_Same = std::cos(0.01f * 0.5f);
+    size_t s_Want = 0;
+
+    for (size_t i = 0; i < s_Now.size(); ++i) {
+        const float s_By = i % 3 == 0 ? 0.03f : i % 3 == 1 ? 0.003f : 0.f;
+        s_Now[i] = Turned(a[i], s_By);
+        s_Want += i % 3 == 0;
+    }
+
+    std::vector<uint8_t> s_Bits(29, 0xFF);
+    CHECK(ChangedBones(s_Now.data(), a.data(), a.size(), s_Same, s_Bits.data()) == s_Want);
+
+    for (size_t i = 0; i < a.size(); ++i)
+        CHECK(((s_Bits[i / 8] >> (i % 8)) & 1) == (i % 3 == 0));
+}
+
+TEST(Pose29_DeltaRoundTripsAndLiesOnItsBase) {
+    std::mt19937 s_Rng(2903);
+    std::uniform_real_distribution<float> s_Dist(-1.f, 1.f);
+    Pose s_Base;
+
+    for (int i = 0; i < 231; ++i)
+        s_Base.rotations.push_back(Normalize(Quat { s_Dist(s_Rng), s_Dist(s_Rng), s_Dist(s_Rng), s_Dist(s_Rng) }));
+
+    MsgPoseDelta m, o;
+    m.epoch = 3;
+    m.stamp = 0xFFFFFFF0u;
+    m.number = 200;
+    m.base = 198;
+    m.full = false;
+    m.pose = s_Base;
+    m.pose.pelvisPos = { 0.f, 0.1f, 0.9f };
+    m.changed.assign(29, 0);
+
+    for (const int i : { 0, 9, 100, 230 }) {
+        m.pose.rotations[i] = Quat { 0.6f, 0.f, 0.8f, 0.f };
+        m.changed[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
+    }
+
+    const auto s_Bytes = Encode(m);
+    CHECK_MSG(s_Bytes.size() < 90, "%zu bytes", s_Bytes.size());
+    REQUIRE(Decode(s_Bytes, o));
+    CHECK(o.stamp == 0xFFFFFFF0u && o.number == 200 && o.base == 198 && !o.full);
+    REQUIRE(o.Lay(s_Base));
+
+    for (size_t i = 0; i < 231; ++i)
+        CHECK(AngleBetween(o.pose.rotations[i], m.pose.rotations[i]) < 0.005f);
+
+    // Another skeleton's pose is no base for it, and every whole one fits a packet.
+    Pose s_Other;
+    s_Other.rotations.resize(60);
+    REQUIRE(Decode(s_Bytes, o));
+    CHECK(!o.Lay(s_Other));
+    m.full = true;
+    m.pose.rotations.resize(kMaxPoseBones);
+    CHECK(Encode(m).size() <= kMaxMessageSize);
+
+    // Broken ones don't get through.
+    m.full = false;
+    m.pose.rotations.resize(12);
+    m.changed = { 0xFF, 0xFF }; // bits past the last bone
+    CHECK(!Decode(Encode(m), o));
+}
+
+namespace {
+// Two connections with p_Loss of the packets lost and p_Delay s one way, stepped at 100 Hz. How long each reliable
+// message took is told to p_Took.
+struct Lossy {
+    // (Their counts begin anywhere, as in a session.)
+    Connection a, b;
+    std::mt19937 rng;
+    double loss, delay, t = 0.0;
+    std::vector<std::pair<double, std::vector<uint8_t>>> toA, toB;
+    std::map<int, double> sentAt;
+    std::vector<double> took;
+    int next = 0;
+
+    Lossy(uint32_t p_Seed, double p_Loss, double p_Delay, uint16_t p_First = 0) :
+        a(Endpoint { 1, 1 }, p_First), b(Endpoint { 2, 2 }, static_cast<uint16_t>(p_First + 777)), rng(p_Seed), loss(p_Loss), delay(p_Delay) {}
+
+    void Send() {
+        ByteWriter w;
+        w.U32(static_cast<uint32_t>(next));
+        sentAt[next++] = t;
+        a.SendReliable(MsgType::MissionEvent, w.Data());
+    }
+
+    void Step() {
+        t += 0.01;
+        std::uniform_real_distribution<double> s_Unit(0.0, 1.0);
+
+        for (int s_Side = 0; s_Side < 2; ++s_Side) {
+            Connection& s_From = s_Side ? b : a;
+            auto& s_Way = s_Side ? toA : toB;
+            // (Something goes each way all the time, as in a mission.)
+            s_From.SendUnreliable(MsgType::AvatarState, std::vector<uint8_t>(40, 1), { 1, static_cast<uint64_t>(next) });
+            std::vector<std::vector<uint8_t>> s_Out;
+            s_From.Flush(t, s_Out);
+
+            for (auto& s_Packet : s_Out)
+                if (s_Unit(rng) >= loss)
+                    s_Way.push_back({ t + delay, std::move(s_Packet) });
+        }
+
+        for (int s_Side = 0; s_Side < 2; ++s_Side) {
+            Connection& s_To = s_Side ? a : b;
+            auto& s_Way = s_Side ? toA : toB;
+
+            for (auto s_It = s_Way.begin(); s_It != s_Way.end();) {
+                if (s_It->first > t) {
+                    ++s_It;
+                    continue;
+                }
+
+                s_To.Receive(s_It->second.data(), s_It->second.size(), t);
+                s_It = s_Way.erase(s_It);
+            }
+        }
+
+        Message m;
+
+        while (a.PopMessage(m)) {}
+
+        while (b.PopMessage(m))
+            if (m.type == MsgType::MissionEvent) {
+                ByteReader r(m.payload);
+                uint32_t s_Id = 0;
+                r.U32(s_Id);
+                took.push_back(t - sentAt[static_cast<int>(s_Id)]);
+            }
+    }
+};
+}
+
+// A lost event is noticed by the packets after it, not by waiting for it; with spare copies most never wait at all.
+TEST(Link29_LostEventsGoAgainAtOnce) {
+    double s_Average[2] {}, s_Worst[2] {};
+    uint64_t s_Spares[2] {};
+
+    // (What they take on a line that loses nothing, in these steps.)
+    Lossy s_Clean(1, 0.0, 0.05);
+    double s_Least = 0.0;
+
+    for (int i = 0; i < 40000; ++i) {
+        if (i % 20 == 0)
+            s_Clean.Send();
+
+        s_Clean.Step();
+    }
+
+    for (const double s_Took : s_Clean.took)
+        s_Least += s_Took / s_Clean.took.size();
+
+    for (int s_Safe = 0; s_Safe < 2; ++s_Safe) {
+        Lossy l(2904, 0.12, 0.05);
+        l.a.SetLossy(s_Safe != 0);
+
+        for (int i = 0; i < 40000; ++i) {
+            if (i % 20 == 0)
+                l.Send();
+
+            l.Step();
+        }
+
+        for (int i = 0; i < 300; ++i)
+            l.Step();
+
+        CHECK_MSG(l.took.size() == 2000, "%zu of 2000 came", l.took.size());
+
+        for (const double s_Took : l.took) {
+            s_Average[s_Safe] += s_Took / l.took.size();
+            s_Worst[s_Safe] = std::max(s_Worst[s_Safe], s_Took);
+        }
+
+        s_Spares[s_Safe] = l.a.Stats().spares;
+        CHECK_MSG(std::fabs(l.a.Stats().outLossPercent - 12.0) < 6.0, "%.1f%% lost", l.a.Stats().outLossPercent);
+        CHECK(l.a.Stats().packetsLost > 3000);
+    }
+
+    CHECK(s_Spares[0] == 0 && s_Spares[1] >= 1700);
+    CHECK_MSG(s_Average[0] < s_Least + 0.035, "%.0f ms on average, %.0f at worst", s_Average[0] * 1000.0, s_Worst[0] * 1000.0);
+    CHECK_MSG(s_Average[1] < s_Least + 0.008, "%.0f ms on average, %.0f at worst", s_Average[1] * 1000.0, s_Worst[1] * 1000.0);
+    printf("    12%% lost: events take %.0f ms on average, %.0f with spare copies, %.0f when nothing is lost\n", s_Average[0] * 1000.0, s_Average[1] * 1000.0, s_Least * 1000.0);
+}
+
+// On a line that loses nothing next to nothing is sent twice, though packets overtake each other.
+TEST(Link29_OvertakingIsNoLoss) {
+    for (const double s_Most : { 0.03, 0.08 }) {
+        Lossy l(2905, 0.0, 0.04);
+        std::uniform_real_distribution<double> s_Jitter(0.0, s_Most);
+
+        for (int i = 0; i < 3000; ++i) {
+            if (i % 15 == 0)
+                l.Send();
+
+            l.Step();
+
+            for (auto* s_Way : { &l.toA, &l.toB })
+                if (!s_Way->empty())
+                    s_Way->back().first = l.t + 0.04 + s_Jitter(l.rng);
+        }
+
+        // (Up to eight places back: one in a hundred.)
+        const uint64_t s_Taken = l.a.Stats().packetsLost + l.b.Stats().packetsLost;
+        CHECK_MSG(s_Taken < (s_Most < 0.05 ? 5u : 120u), "%llu of 6000 taken for lost", static_cast<unsigned long long>(s_Taken));
+        CHECK_MSG(l.a.Stats().resends < 10, "%llu sent again", static_cast<unsigned long long>(l.a.Stats().resends));
+    }
+}
+
+// Losses are noticed from the start, wherever the packets' count begins.
+TEST(Link29_LossesAreSeenWhereverTheCountBegins) {
+    for (const uint32_t s_First : { 0u, 5u, 9000u, 32760u, 32768u, 33000u, 50000u, 65530u }) {
+        Lossy l(2911, 0.2, 0.03, static_cast<uint16_t>(s_First));
+
+        for (int i = 0; i < 500; ++i)
+            l.Step();
+
+        CHECK_MSG(l.a.Stats().packetsLost > 60 && l.b.Stats().packetsLost > 60, "from %u: %llu and %llu of about 100 seen", s_First,
+            static_cast<unsigned long long>(l.a.Stats().packetsLost), static_cast<unsigned long long>(l.b.Stats().packetsLost));
+    }
+}
+
+// What went in a packet is told back once: arrived or lost, never both, never neither.
+TEST(Link29_FateOfEverythingSentIsTold) {
+    for (const double s_Loss : { 0.0, 0.3 }) {
+        Lossy l(2906, s_Loss, 0.03);
+        std::map<int, int> s_Fate;
+        int s_Sent = 0;
+
+        for (int i = 0; i < 900; ++i) {
+            if (i < 700) {
+                l.a.SendUnreliable(MsgType::Pose, std::vector<uint8_t>(20, 2), { 7, static_cast<uint64_t>(s_Sent) });
+                ++s_Sent;
+            }
+
+            l.Step();
+
+            for (const auto& s_Tag : l.a.TakeArrived())
+                if (s_Tag.kind == 7)
+                    s_Fate[static_cast<int>(s_Tag.value)] += 1;
+
+            for (const auto& s_Tag : l.a.TakeLost())
+                if (s_Tag.kind == 7)
+                    s_Fate[static_cast<int>(s_Tag.value)] += 1000;
+        }
+
+        int s_Arrived = 0, s_Lost = 0, s_Odd = 0;
+
+        for (const auto& [s_Id, s_Times] : s_Fate)
+            ++(s_Times == 1 ? s_Arrived : s_Times == 1000 ? s_Lost : s_Odd);
+
+        CHECK_MSG(s_Odd == 0, "%d told twice", s_Odd);
+        CHECK_MSG(s_Arrived + s_Lost >= s_Sent - 2, "%d of %d told", s_Arrived + s_Lost, s_Sent);
+        CHECK(s_Loss > 0.0 ? s_Lost > 120 : s_Lost == 0);
+    }
+}
+
+namespace {
+// A runner at 4 m/s sent every p_Every s, each update coming p_Late(i) s later than the line's 20 ms, shown at
+// 100 frames a second. What it looked like from second 2 on.
+struct Shown {
+    double behind = 0.0;   // s, on average
+    double unevenest = 0.0; // the fastest it ever moved against how fast it runs
+    double stood = 0.0;    // s it didn't move at all
+    double back = 0.0;     // m, the furthest it went backwards
+};
+
+Shown ShowRunner(double p_Every, const std::function<double(int)>& p_Late, double p_Carry) {
+    SnapshotBuffer b(0.1);
+    b.SetStamps(kStampsPerSecond);
+    b.SetHoldGap(0.35);
+    b.SetCarry(p_Carry);
+    struct Coming {
+        double at;
+        uint32_t stamp;
+        Transform xf;
+    };
+    std::vector<Coming> s_Way;
+
+    for (int i = 0; i * p_Every < 14.0; ++i) {
+        Transform x;
+        x.pos = { static_cast<float>(4.0 * i * p_Every), 0.f, 0.f };
+        s_Way.push_back({ i * p_Every + 0.02 + p_Late(i), static_cast<uint32_t>(std::lround(i * p_Every * kStampsPerSecond)), x });
+    }
+
+    std::stable_sort(s_Way.begin(), s_Way.end(), [](const Coming& a, const Coming& c) { return a.at < c.at; });
+    Shown s;
+    size_t s_Next = 0;
+    double s_Was = 0.0;
+    int s_Frames = 0;
+
+    for (double t = 0.0; t < 13.0; t += 0.01) {
+        for (; s_Next < s_Way.size() && s_Way[s_Next].at <= t; ++s_Next)
+            b.Push(s_Way[s_Next].at, s_Way[s_Next].stamp, s_Way[s_Next].xf);
+
+        b.Retarget(b.Wanted(0.0, 0.5));
+        Transform x;
+
+        if (!b.Sample(t, x))
+            continue;
+
+        if (t > 2.0) {
+            const double s_Speed = (x.pos.x - s_Was) / 0.01 / 4.0;
+            s.behind += t - x.pos.x / 4.0;
+            s.unevenest = std::max(s.unevenest, s_Speed);
+            s.stood += s_Speed < 0.02 ? 0.01 : 0.0;
+            s.back = std::max(s.back, s_Was - x.pos.x);
+            ++s_Frames;
+        }
+
+        s_Was = x.pos.x;
+    }
+
+    s.behind /= std::max(1, s_Frames);
+    return s;
+}
+}
+
+TEST(Playback29_CloseBehindAndSmooth) {
+    // One PC: every 11 ms, on time.
+    Shown s = ShowRunner(1.0 / 90.0, [](int) { return 0.0; }, 0.1);
+    CHECK_MSG(s.behind < 0.045, "%.0f ms behind", s.behind * 1000.0);
+    CHECK_MSG(s.unevenest < 1.12 && s.stood == 0.0 && s.back <= 0.0, "up to %.2f times its speed, stood %.2f s", s.unevenest, s.stood);
+
+    // A home network's jitter.
+    std::mt19937 s_Rng(2907);
+    std::uniform_real_distribution<double> s_Jitter(0.0, 0.012);
+    s = ShowRunner(1.0 / 60.0, [&](int) { return s_Jitter(s_Rng); }, 0.1);
+    CHECK_MSG(s.behind < 0.07, "%.0f ms behind", s.behind * 1000.0);
+    CHECK_MSG(s.unevenest < 1.2 && s.stood == 0.0 && s.back <= 0.0, "up to %.2f times its speed, stood %.2f s", s.unevenest, s.stood);
+}
+
+// The line stops for a tenth of a second now and then (Wi-Fi does), and everything comes at once after it.
+TEST(Playback29_AShortBreakIsRunThrough) {
+    const auto s_Breaks = [](int i) {
+        const double s_In = std::fmod(i / 60.0, 3.0);
+        return s_In > 2.0 && s_In < 2.1 ? 2.1 - s_In : 0.0;
+    };
+    const Shown s_With = ShowRunner(1.0 / 60.0, s_Breaks, 0.1), s_Without = ShowRunner(1.0 / 60.0, s_Breaks, 0.0);
+    CHECK_MSG(s_With.stood == 0.0, "stood %.2f s", s_With.stood);
+    CHECK_MSG(s_With.unevenest < 1.6, "up to %.2f times its speed", s_With.unevenest);
+    CHECK_MSG(s_With.back < 0.002, "%.3f m back", s_With.back);
+    CHECK_MSG(s_Without.stood > 0.0, "the test means nothing: it never ran dry");
+    printf("    a break of 100 ms every 3 s: %.0f ms behind, at most %.2f times its speed (without carrying on: %.2f, stood %.2f s)\n", s_With.behind * 1000.0, s_With.unevenest,
+        s_Without.unevenest, s_Without.stood);
+}
+
+// Our own slow frame reads four packets at once: they came in time, and nothing is shown further behind for it.
+TEST(Playback29_OurSlowFramesArentTheLines) {
+    double s_Delay[2];
+
+    for (int s_Knows = 0; s_Knows < 2; ++s_Knows) {
+        SnapshotBuffer b(0.1);
+        b.SetStamps(kStampsPerSecond);
+        int s_Next = 0;
+
+        for (double t = 0.0; t < 6.0; t += std::fmod(t, 1.0) < 0.01 ? 0.12 : 0.01) {
+            for (; s_Next / 60.0 + 0.005 <= t; ++s_Next) {
+                Transform x;
+                b.Push(s_Knows ? s_Next / 60.0 + 0.005 : t, static_cast<uint32_t>(std::lround(s_Next / 60.0 * kStampsPerSecond)), x);
+            }
+
+            b.Retarget(b.Wanted(0.0, 0.5));
+            Transform x;
+            b.Sample(t, x);
+        }
+
+        s_Delay[s_Knows] = b.Delay();
+    }
+
+    CHECK_MSG(s_Delay[1] < 0.035 && s_Delay[0] > s_Delay[1] * 1.5, "%.0f ms when it knows when they came, %.0f when not", s_Delay[1] * 1000.0, s_Delay[0] * 1000.0);
+}
+
+// The clock runs out after five days, and nothing that is shown is kept twice.
+TEST(Playback29_ClockWrapsAndOldOnesGo) {
+    SnapshotBuffer b(0.05);
+    b.SetStamps(kStampsPerSecond);
+    uint32_t s_Stamp = 0xFFFFFFFFu - 5000;
+
+    for (int i = 0; i < 300; ++i) {
+        Transform x;
+        x.pos.x = static_cast<float>(i);
+        b.Push(i * 0.01, s_Stamp, x);
+        s_Stamp += 100;
+        REQUIRE(b.Sample(i * 0.01, x));
+
+        if (i > 20)
+            CHECK_MSG(std::fabs(x.pos.x - (i - 5)) < 1.1f, "%d shows %.1f", i, x.pos.x);
+    }
+
+    CHECK_MSG(b.Kept() < 12, "%zu kept", b.Kept());
+}
+
+// Two games on one PC, the frame rates they could do together (the second one has the harder time).
+namespace {
+struct Shared29 {
+    FramePace a, b;
+    FrameGrid gridA, gridB;
+    double aWork, bWork; // s of work a frame takes with the PC to itself
+    double t = 0.0;
+    // Each one's frame in progress: work left, when it may begin.
+    double leftA = 0.0, leftB = 0.0, untilA = 0.0, untilB = 0.0, startA = 0.0, startB = 0.0, waitA = 0.0, waitB = 0.0;
+    std::vector<double> framesA, framesB;
+
+    Shared29(double p_A, double p_B) : aWork(p_A), bWork(p_B) {
+        leftA = p_A;
+        leftB = p_B;
+    }
+
+    // The PC gives all of itself to whoever works, half each when both do.
+    void Run(double p_Seconds) {
+        constexpr double c_Step = 0.0001;
+        framesA.clear();
+        framesB.clear();
+
+        for (const double s_End = t + p_Seconds; t < s_End;) {
+            t += c_Step;
+            const bool s_A = t >= untilA, s_B = t >= untilB;
+            const double s_Each = s_A && s_B ? c_Step * 0.5 : c_Step;
+
+            if (s_A && (leftA -= s_Each) <= 0.0)
+                Next(a, gridA, aWork, leftA, untilA, startA, waitA, framesA);
+
+            if (s_B && (leftB -= s_Each) <= 0.0)
+                Next(b, gridB, bWork, leftB, untilB, startB, waitB, framesB);
+
+            PaceNews s_News;
+
+            if (a.NewsDue(t, s_News))
+                b.Partner(s_News, t);
+
+            if (b.NewsDue(t, s_News))
+                a.Partner(s_News, t);
+        }
+    }
+
+    void Next(FramePace& p, FrameGrid& g, double p_Work, double& p_Left, double& p_Until, double& p_Start, double& p_Wait, std::vector<double>& p_Frames) {
+        const double s_Until = std::max(t, g.Next(t, p.Least()));
+        const double s_Waited = s_Until - t;
+        p.Frame(s_Until - p_Start, s_Waited, t);
+        p_Frames.push_back(s_Until - p_Start);
+        p_Start = p_Until = s_Until;
+        p_Wait = s_Waited;
+        p_Left = p_Work;
+    }
+
+    static double Fps(const std::vector<double>& p_Frames) {
+        double s_Sum = 0.0;
+
+        for (const double f : p_Frames)
+            s_Sum += f;
+
+        return p_Frames.empty() ? 0.0 : p_Frames.size() / s_Sum;
+    }
+};
+}
+
+TEST(Pace29_TheFasterGameMakesRoomForTheSlower) {
+    // One has 4 ms of work a frame, the other 7: side by side 125 and 71 frames a second.
+    Shared29 s_Off(0.004, 0.007), s_On(0.004, 0.007);
+    s_On.a.even = s_On.b.even = true;
+    s_Off.Run(20.0);
+    s_On.Run(20.0);
+    s_Off.Run(10.0);
+    s_On.Run(10.0);
+    const double a0 = Shared29::Fps(s_Off.framesA), b0 = Shared29::Fps(s_Off.framesB), a1 = Shared29::Fps(s_On.framesA), b1 = Shared29::Fps(s_On.framesB);
+    CHECK_MSG(b1 > b0 * 1.08, "the slower one: %.0f before, %.0f now", b0, b1);
+    CHECK_MSG(a1 >= b1 * 0.97, "the faster one fell behind: %.0f against %.0f", a1, b1);
+    // (Never more than a quarter given, by its own measure of what it could do.)
+    CHECK_MSG(a1 > a0 * 0.68, "the faster one: %.0f before, %.0f now", a0, a1);
+    printf("    %.0f and %.0f frames a second before, %.0f and %.0f with the faster one making room\n", a0, b0, a1, b1);
+}
+
+TEST(Pace29_LeavesThemAloneOtherwise) {
+    // Alike already: neither is held, and neither drags the other down and down.
+    Shared29 s_Alike(0.005, 0.0051);
+    s_Alike.a.even = s_Alike.b.even = true;
+    s_Alike.Run(60.0);
+    const double s_A = Shared29::Fps(s_Alike.framesA), s_B = Shared29::Fps(s_Alike.framesB);
+    CHECK_MSG(s_A > 95.0 && s_B > 93.0, "%.0f and %.0f of 100", s_A, s_B);
+
+    // The other one crawls: 60 a second is the least, whatever it does.
+    FramePace p;
+    p.even = true;
+    double t = 0.0;
+
+    for (int i = 0; i < 4000; ++i) {
+        const double s_Took = std::max(1.0 / 140.0, p.Least());
+        t += s_Took;
+        p.Partner({ 20.0, 20.0 }, t);
+        p.Frame(s_Took, std::max(0.0, s_Took - 1.0 / 140.0), t);
+    }
+
+    CHECK_MSG(p.Fps() > 100.0 && p.Fps() < 110.0, "%.0f of 140", p.Fps());
+
+    // It stops telling (it left): let go within seconds.
+    for (int i = 0; i < 3000; ++i) {
+        const double s_Took = std::max(1.0 / 140.0, p.Least());
+        t += s_Took;
+        p.Frame(s_Took, std::max(0.0, s_Took - 1.0 / 140.0), t);
+    }
+
+    CHECK_MSG(p.Fps() > 138.0, "%.0f of 140", p.Fps());
+
+    // One the player themselves limited to 60, though it could do as much: no reason to hold this one.
+    for (int i = 0; i < 3000; ++i) {
+        const double s_Took = std::max(1.0 / 140.0, p.Least());
+        t += s_Took;
+        p.Partner({ 60.0, 140.0 }, t);
+        p.Frame(s_Took, std::max(0.0, s_Took - 1.0 / 140.0), t);
+    }
+
+    CHECK_MSG(p.Fps() > 138.0, "%.0f of 140", p.Fps());
+
+    // Switched off, and the player's own limit.
+    p.even = false;
+    CHECK(p.Least() == 0.0);
+    p.limit = 60.0;
+    CHECK(std::fabs(p.Least() - 1.0 / 60.0) < 1e-9);
+
+    PaceNews n;
+    CHECK(DecodePace(EncodePace({ 87.3, 140.2 }), n) && std::fabs(n.fps - 87.3) < 0.06 && std::fabs(n.could - 140.2) < 0.06);
+    CHECK(!DecodePace("", n) && !DecodePace("nan 5", n) && !DecodePace("60 -1", n) && !DecodePace("60", n));
+}
+
+TEST(Pace29_GridIsEven) {
+    FrameGrid g;
+    // Frames ready at uneven times, all in time for a 10 ms grid: shown exactly on it.
+    std::mt19937 s_Rng(2908);
+    std::uniform_real_distribution<double> s_Work(0.004, 0.0095);
+    double t = 0.0, s_Last = -1.0;
+
+    for (int i = 0; i < 500; ++i) {
+        t = std::max(t, g.Next(t, 0.01));
+
+        if (i > 2)
+            CHECK_MSG(std::fabs(t - s_Last - 0.01) < 1e-6, "%.2f ms", (t - s_Last) * 1000.0);
+
+        s_Last = t;
+        t += s_Work(s_Rng);
+    }
+
+    // A long one isn't made up for by a burst of short ones.
+    t += 0.08;
+    s_Last = std::max(t, g.Next(t, 0.01));
+
+    for (int i = 0; i < 5; ++i) {
+        t = std::max(s_Last + 0.004, g.Next(s_Last + 0.004, 0.01));
+        CHECK_MSG(t - s_Last > 0.0045, "%.2f ms", (t - s_Last) * 1000.0);
+        s_Last = t;
+    }
+
+    CHECK(g.Next(5.0, 0.0) == 5.0);
+}
+
+TEST(Line29_MeasuresTheLine) {
+    LineWatch w;
+    LineState s;
+    CHECK(!w.State(0.0, s));
+    std::mt19937 s_Rng(2909);
+    std::uniform_real_distribution<double> s_Unit(0.0, 1.0);
+    std::vector<std::pair<double, Pulse>> s_Way;
+    int s_Asked = 0;
+
+    // 40 ms there and back, up to 6 more now and then, a tenth lost, the partner's clock 100 s ahead.
+    for (double t = 0.0; t < 30.0; t += 0.001) {
+        if (Pulse p; w.Due(t, p)) {
+            ++s_Asked;
+
+            if (s_Unit(s_Rng) >= 0.1) {
+                const double s_Trip = 0.04 + s_Unit(s_Rng) * 0.006;
+                p.kind = Pulse::Answer;
+                p.answered = t + s_Trip * 0.5 + 100.0;
+                s_Way.push_back({ t + s_Trip, p });
+            }
+        }
+
+        for (auto s_It = s_Way.begin(); s_It != s_Way.end();) {
+            if (s_It->first > t) {
+                ++s_It;
+                continue;
+            }
+
+            w.Answered(s_It->second, t);
+            w.Answered(s_It->second, t); // (a copy of it)
+            s_It = s_Way.erase(s_It);
+        }
+    }
+
+    REQUIRE(w.State(30.0, s));
+    CHECK_MSG(s_Asked > 140 && s_Asked < 170, "%d asked in 30 s", s_Asked);
+    CHECK_MSG(s.rttMs > 40.0 && s.rttMs < 47.0 && s.bestMs >= 40.0 && s.bestMs < 42.0, "%.1f ms, best %.1f", s.rttMs, s.bestMs);
+    CHECK_MSG(s.lossPercent > 1.0 && s.lossPercent < 25.0, "%.1f%% lost", s.lossPercent);
+    CHECK_MSG(std::fabs(s.aheadBy - 100.0) < 0.004, "ahead by %.3f s", s.aheadBy);
+    CHECK(s.heardAt > 28.0);
+
+    // An answer to a question never asked, or with the time changed, counts for nothing.
+    const double s_Was = s.rttMs;
+    w.Answered({ Pulse::Answer, 99999, 29.0, 0.0 }, 30.0);
+    CHECK(w.State(30.0, s) && s.rttMs == s_Was);
+
+    // Packets that aren't questions.
+    Pulse p { Pulse::Ask, 5, 1.0, 2.0 };
+    const auto s_Bytes = p.Write();
+    Pulse q;
+    CHECK(q.Read(s_Bytes.data(), s_Bytes.size()) && q.id == 5 && q.asked == 1.0 && q.answered == 2.0);
+    CHECK(!q.Read(s_Bytes.data(), s_Bytes.size() - 1));
+    CHECK(!Connection::IsPacket(s_Bytes.data(), s_Bytes.size()));
+}
+
+TEST(Grade29_FindsWhatTheLineCarries) {
+    // One home: all of it at once.
+    LinkGrade g;
+    CHECK(g.Level() == LinkGrade::kNormal);
+    g.Step({ true, 3.0, 2.0, 0.0, false }, 1.0);
+    CHECK(g.Level() == LinkGrade::kMost);
+
+    // The internet, clean: up a step at a time.
+    g.Reset();
+    double t = 0.0;
+    int s_At10 = -1;
+
+    for (; t < 60.0; t += 0.5) {
+        g.Step({ true, 45.0, 40.0, 0.5, false }, t);
+
+        if (t == 10.0)
+            s_At10 = g.Level();
+    }
+
+    CHECK_MSG(s_At10 == LinkGrade::kHigh && g.Level() == LinkGrade::kMost, "%d after 10 s, %d after a minute", s_At10, g.Level());
+
+    // It can't carry the most: down in seconds, and tried again more and more seldom.
+    int s_Changes = 0, s_Bad = 0, s_Steps = 0;
+
+    for (const double s_End = t + 600.0; t < s_End; t += 0.5) {
+        const int s_Was = g.Level();
+        const bool s_Full = s_Was == LinkGrade::kMost;
+        g.Step({ true, s_Full ? 160.0 : 45.0, 40.0, 0.5, false }, t);
+        s_Changes += g.Level() != s_Was;
+        s_Bad += s_Full;
+        ++s_Steps;
+    }
+
+    CHECK_MSG(s_Changes <= 16 && s_Bad < s_Steps / 25, "changed %d times in ten minutes, too much for %.0f s", s_Changes, s_Bad * 0.5);
+
+    // A poor radio: packets lost here and there don't lower it (sending less brings none of them back).
+    const int s_Before = g.Level();
+
+    for (const double s_End = t + 60.0; t < s_End; t += 0.5)
+        g.Step({ true, 48.0, 40.0, 5.0, false }, t);
+
+    CHECK(g.Level() >= s_Before);
+
+    // Struggling for good: down to the least.
+    for (const double s_End = t + 30.0; t < s_End; t += 0.5)
+        g.Step({ true, 45.0, 40.0, 0.0, true }, t);
+
+    CHECK(g.Level() == LinkGrade::kLow);
 }

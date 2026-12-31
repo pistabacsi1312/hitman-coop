@@ -55,8 +55,13 @@ BodyTold ScanBody(uint64_t p_Id, BodyRecord& p_Body, bool p_New, const BodyScan&
     if (p_Now - p_Body.downAt < fallTime || p_Scan.partnersHands) {
         p_Body.agreed = p_Body.last = s_Pos;
         p_Body.stillSince = p_Now;
+        p_Body.layKnown = false;
         return BodyTold::Nothing;
     }
+
+    // In somebody's hands, or on its way to where the partner's lies: where it lies is looked at anew.
+    if (s_OurDrag || p_Body.handled || p_Scan.beingPulled || p_Scan.hiddenFlag || p_Body.hidden || p_Body.peerHidden)
+        p_Body.layKnown = false;
 
     if (Distance(s_Pos, p_Body.last) > moving) {
         p_Body.last = s_Pos;
@@ -87,8 +92,24 @@ BodyTold ScanBody(uint64_t p_Id, BodyRecord& p_Body, bool p_New, const BodyScan&
     // been told as moved on the way, lying by the container a moment before the dump).
     const bool s_OursLately = p_Body.handled || p_Now - p_Body.handledAt < handledLately;
 
-    if ((p_Scan.hiddenFlag == p_Body.hidden || !s_OursLately) && !s_Moved)
-        return BodyTold::Nothing;
+    if ((p_Scan.hiddenFlag == p_Body.hidden || !s_OursLately) && !s_Moved) {
+        // Carried off by the game's NPCs: only one game has them do it, and the partner's lay where it was
+        // (Whittleton Creek: 22 m apart).
+        if (p_Body.handled || p_Scan.beingPulled || p_Scan.hiddenFlag || p_Body.hidden || p_Body.peerHidden || p_Now - p_Body.stillSince < carriedStill)
+            return BodyTold::Nothing;
+
+        const bool s_Carried = p_Body.layKnown && Distance(s_Pos, p_Body.lay) > carriedFar;
+        p_Body.lay = s_Pos;
+        p_Body.layKnown = true;
+
+        if (!s_Carried)
+            return BodyTold::Nothing;
+
+        p_Body.agreed = s_Pos;
+        p_Body.placeTold = true;
+        p_Out.push_back({ p_Id, ItemFlag_Body, p_Scan.xf });
+        return BodyTold::Carried;
+    }
 
     p_Body.hidden = p_Scan.hiddenFlag;
     p_Body.agreed = s_Pos;

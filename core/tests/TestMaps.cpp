@@ -94,6 +94,12 @@ struct Outcome {
     int lifeApart = 0;    // at the end: dead or down in one game only
     int placeApart = 0;   // at the end: more than 2.5 m apart
     int handOvers = 0;
+    int errands = 0, errandsCut = 0; // guards sick or lured somewhere; of those, taken off it halfway though no one was after them
+    // Guards who have noticed one player all the way (and not the other): how often, in how many of them no game that
+    // could act on it ran the guard within half a second, and how long they stood there not reacting, in all.
+    int noticed = 0, deaf = 0;
+    double deafTime = 0.0;
+    double besideTime = 0.0, besideWrong = 0.0; // NPC-seconds within 15 m of a fight; of those, run by the game it isn't in
     double nearTime = 0.0, nearTheirs = 0.0; // NPC-seconds within 4 m of one player only; of those, run by the other's game
     double seconds = 0.0;
     size_t npcs = 0;
@@ -114,10 +120,12 @@ Outcome Play(const MapScene& p_Map, const SceneDesc& p_Scene, int p_HostStart, i
     auto s_Net = SimNetwork::Create(p_Seed);
     FakeWorld s_Worlds[2] = { FakeWorld("host"), FakeWorld("client") };
     SessionConfig s_Config;
-    // As split-screen sets it.
-    s_Config.npcInterval = 1.0 / 20.0;
-    s_Config.npcPoseMax = 96;
-    s_Config.npcPoseRange = 90.f;
+    // Every third session over a poor internet link, the rest on one PC: the detail as the mod sets it for each.
+    const bool s_Poor = p_Seed % 3 == 2;
+    s_Config.quality = s_Poor ? 4 : 3;
+
+    if (std::getenv("MAPS_OLDEYES"))
+        s_Config.fightJoinRange = 0.f;
 
     // Tried out: MAPS_TUNE="near nearkeep claim release hosttake hold stick"
     if (const char* s_Tune = std::getenv("MAPS_TUNE")) {
@@ -133,8 +141,9 @@ Outcome Play(const MapScene& p_Map, const SceneDesc& p_Scene, int p_HostStart, i
         }
     }
     Session s_Host(s_Worlds[0], s_Config), s_Client(s_Worlds[1], s_Config);
-    // Every third session over a poor internet link, the rest on one PC.
-    s_Net->config = p_Seed % 3 == 2 ? SimNetwork::LinkConfig { 0.03, 0.14, 0.03, 0.01, false } : SimNetwork::LinkConfig { 0.0, 0.004, 0.0, 0.0, false };
+    s_Net->config = s_Poor ? SimNetwork::LinkConfig { 0.03, 0.14, 0.03, 0.01, false } : SimNetwork::LinkConfig { 0.0, 0.004, 0.0, 0.0, false };
+
+    const bool s_OldEyes = std::getenv("MAPS_OLDEYES") != nullptr; // by distance and angle, no joining of fights: how it was
 
     for (auto& w : s_Worlds) {
         w.logLevel = std::getenv("MAPS_TRACE") ? LogLevel::Debug : LogLevel::Error;
@@ -142,7 +151,15 @@ Outcome Play(const MapScene& p_Map, const SceneDesc& p_Scene, int p_HostStart, i
         w.faceWalk = true;
         w.walls = true;
         w.legsOneIn = 12;
+        w.eyes = !s_OldEyes;
     }
+
+    MsgPlayerState s_States[2];
+    std::map<uint64_t, double> s_DeafSince[2];
+    // Guards fighting one player for 10 to 25 s: who, until when.
+    std::map<uint64_t, std::pair<int, double>> s_FightsOn;
+    std::mt19937 s_FightRng(p_Seed ^ 0xF167);
+    double s_NextFight = 20.0;
 
     // Some come into the mission later, in each game at its own moment.
     std::map<uint64_t, std::pair<NpcState, std::array<double, 2>>> s_Late;
@@ -178,11 +195,27 @@ Outcome Play(const MapScene& p_Map, const SceneDesc& p_Scene, int p_HostStart, i
 
     double t = 0.0;
     constexpr double dt = 1.0 / 30.0;
+    // The network threads (LiveSocket.h): they tell when each packet came and what the line is like.
+    s_Net->arrivals = true;
+    s_Net->line = [&](const Endpoint&, LineState& p_Out) {
+        p_Out = s_Poor ? LineState { 170.0, 90.0, 40.0, 6.0, t, 0.0 } : LineState { 2.0, 0.5, 1.0, 0.0, t, 0.0 };
+        return true;
+    };
     Vec3 s_Goal[2] = { s_Worlds[0].player.pos, s_Worlds[1].player.pos };
     float s_Speed[2] = { 1.5f, 1.5f };
     std::map<uint64_t, double> s_BothSince, s_NeitherSince, s_ApartSince;
     std::set<uint64_t> s_Both, s_Neither, s_Apart, s_HostHad;
     double s_NextEvent = 15.0, s_NextSample = 10.0;
+    // Guards sick or lured somewhere in one game, for 5 to 35 s (sync fix 26). Dice of its own: the rest plays as before.
+    struct OnErrand {
+        int who = 0;
+        bool sick = false, cut = false;
+        double until = 0.0;
+    };
+    std::map<uint64_t, OnErrand> s_Errands;
+    std::mt19937 s_ErrandRng(p_Seed ^ 0xE44A);
+    double s_NextErrand = 12.0, s_NextErrandLook = 0.0;
+    const bool s_NoErrands = std::getenv("MAPS_NOERRANDS") != nullptr; // told of none: how it was
     int s_Kills = 0;
     double s_BlackoutUntil = -1.0;
     const double s_Quiet = p_Length - 75.0; // nothing new from here on: everything must come together
@@ -261,7 +294,10 @@ Outcome Play(const MapScene& p_Map, const SceneDesc& p_Scene, int p_HostStart, i
                     MsgPlayerState s_State;
                     if (s_Rng() % 2)
                         s_State.threat = Threat_Combat;
+                    else if (s_FightRng() % 2)
+                        s_State.flags = PlayerFlag_Trespassing;
                     s_Sessions[w]->SetLocalPlayerState(s_State);
+                    s_States[w] = s_State;
                     break;
                 }
                 case 7: // both run to each other
@@ -277,6 +313,110 @@ Outcome Play(const MapScene& p_Map, const SceneDesc& p_Scene, int p_HostStart, i
                     break;
             }
         }
+
+        if (t > s_NextErrand && t < s_Quiet && s_Host.Synced() && s_Client.Synced()) {
+            s_NextErrand = t + 3.0 + s_ErrandRng() % 5;
+            const int w = s_ErrandRng() % 2;
+            std::vector<uint64_t> s_Near;
+
+            // One this game runs itself, up to 30 m off.
+            for (const auto& [s_Id, s_Npc] : s_Worlds[w].npcs)
+                if (s_Npc.Alive() && !(s_Npc.flags & NpcFlag_Pacified) && !s_Worlds[w].puppets.count(s_Id) && s_Worlds[1 - w].puppets.count(s_Id) && !s_Errands.count(s_Id) &&
+                    Distance(s_Npc.xf.pos, s_Worlds[w].player.pos) < 30.f)
+                    s_Near.push_back(s_Id);
+
+            if (!s_Near.empty()) {
+                const uint64_t s_Id = s_Near[s_ErrandRng() % s_Near.size()];
+                s_Errands[s_Id] = { w, s_ErrandRng() % 2 == 0, false, t + 5.0 + s_ErrandRng() % 31 };
+                ++r.errands;
+            }
+        }
+
+        if (t >= s_NextErrandLook) {
+            s_NextErrandLook = t + 0.5;
+
+            for (auto s_It = s_Errands.begin(); s_It != s_Errands.end();) {
+                const auto s_Npc = s_Worlds[s_It->second.who].npcs.find(s_It->first);
+
+                if (t > s_It->second.until || s_Npc == s_Worlds[s_It->second.who].npcs.end() || !s_Npc->second.Alive() || (s_Npc->second.flags & NpcFlag_Pacified)) {
+                    r.errandsCut += s_It->second.cut ? 1 : 0;
+                    s_It = s_Errands.erase(s_It);
+                    continue;
+                }
+
+                // (The game only says so of one its own AI runs.)
+                if (s_Worlds[s_It->second.who].puppets.count(s_It->first))
+                    s_It->second.cut = true;
+                else if (!s_NoErrands)
+                    s_Sessions[s_It->second.who]->NpcErrand(s_It->first, s_It->second.sick, t);
+
+                ++s_It;
+            }
+        }
+
+        // Fights: one a game runs itself, near its player.
+        if (t > s_NextFight && t < s_Quiet && s_Host.Synced() && s_Client.Synced()) {
+            s_NextFight = t + 15.0 + s_FightRng() % 15;
+            const int w = s_FightRng() % 2;
+
+            for (const auto& [s_Id, s_Npc] : s_Worlds[w].npcs)
+                if (s_Npc.Alive() && !(s_Npc.flags & NpcFlag_Pacified) && !s_Worlds[w].puppets.count(s_Id) && s_Worlds[1 - w].puppets.count(s_Id) && !s_FightsOn.count(s_Id) &&
+                    Distance(s_Npc.xf.pos, s_Worlds[w].player.pos) < 15.f) {
+                    s_FightsOn[s_Id] = { w, t + 10.0 + s_FightRng() % 16 };
+                    break;
+                }
+        }
+
+        for (auto s_It = s_FightsOn.begin(); s_It != s_FightsOn.end();) {
+            FakeWorld& s_In = s_Worlds[s_It->second.first];
+            NpcState& s_Npc = s_In.npcs[s_It->first];
+            const bool s_Over = t > s_It->second.second || !s_Npc.Alive() || (s_Npc.flags & NpcFlag_Pacified) || s_In.puppets.count(s_It->first);
+            s_Npc.tension = s_Over ? 1 : 8;
+            s_It = s_Over ? s_FightsOn.erase(s_It) : std::next(s_It);
+        }
+
+        for (int w = 0; w < 2; ++w) {
+            s_Worlds[w].alerts.clear();
+
+            for (const auto& [s_Id, s_Fight] : s_FightsOn)
+                if (s_Fight.first == w)
+                    s_Worlds[w].alerts.push_back({ s_Id, 8 });
+
+            s_Worlds[w].StepEyes(static_cast<float>(dt), s_States[w]);
+        }
+
+        for (int w = 0; w < 2 && s_Host.Synced() && s_Client.Synced(); ++w)
+            for (const auto& [s_Id, s_How] : s_Worlds[w].noticed) {
+                const auto s_Other = s_Worlds[1 - w].noticed.find(s_Id);
+
+                // (One that has noticed both can only see to one of them.)
+                if (s_How.first < 1.f || s_FightsOn.count(s_Id) || (s_Other != s_Worlds[1 - w].noticed.end() && s_Other->second.first > 0.f) || !s_Worlds[1 - w].npcs.count(s_Id)) {
+                    s_DeafSince[w].erase(s_Id);
+                    continue;
+                }
+
+                auto [s_It, s_New] = s_DeafSince[w].emplace(s_Id, t);
+                r.noticed += s_New ? 1 : 0;
+
+                if (s_It->second < 0.0 || !s_Worlds[w].puppets.count(s_Id)) {
+                    if (s_It->second > 0.0)
+                        s_It->second = 1e9; // ours to run: it can act
+                    continue;
+                }
+
+                r.deafTime += dt;
+
+                if (t - s_It->second > 0.5) {
+                    ++r.deaf;
+
+                    if (std::getenv("MAPS_TRACE"))
+                        std::fprintf(stderr, "DEAF t=%.1f %llx noticed %s, legs %zu %zu, %.1f m and %.1f m\n", t, static_cast<unsigned long long>(s_Id), w ? "client" : "host",
+                            s_Worlds[0].legsUntil.count(s_Id), s_Worlds[1].legsUntil.count(s_Id), Distance(s_Worlds[w].npcs[s_Id].xf.pos, s_Worlds[w].player.pos),
+                            Distance(s_Worlds[w].npcs[s_Id].xf.pos, s_Worlds[1 - w].player.pos));
+
+                    s_It->second = -1.0;
+                }
+            }
 
         if (s_BlackoutUntil > 0.0 && t > s_BlackoutUntil) {
             s_Worlds[1].inScene = true;
@@ -323,6 +463,20 @@ Outcome Play(const MapScene& p_Map, const SceneDesc& p_Scene, int p_HostStart, i
                 if (Distance(s_Npc.xf.pos, s_Worlds[i].player.pos) < 4.f && Distance(s_Npc.xf.pos, s_Worlds[1 - i].player.pos) > 15.f) {
                     r.nearTime += 0.5;
                     r.nearTheirs += (i ? s_ClientP : s_HostP) ? 0.5 : 0.0;
+                }
+            }
+
+            // Beside a fight in one game only.
+            if (s_BothUp && s_HostP != s_ClientP && !s_FightsOn.count(s_Id)) {
+                bool s_In[2] = { false, false };
+
+                for (const auto& [s_Fighter, s_Fight] : s_FightsOn)
+                    if (t > s_Fight.second - 7.0 && Distance(s_Worlds[s_Fight.first].npcs[s_Fighter].xf.pos, s_Npc.xf.pos) < 15.f) // (well under way)
+                        s_In[s_Fight.first] = true;
+
+                if (s_In[0] != s_In[1]) {
+                    r.besideTime += 0.5;
+                    r.besideWrong += (s_In[0] ? s_HostP : s_ClientP) ? 0.5 : 0.0;
                 }
             }
 
@@ -438,6 +592,9 @@ TEST(Maps_EveryStartingPairStaysInSync) {
     double s_Played = 0.0, s_NpcMinutes = 0.0;
     int s_HandOvers = 0;
     double s_Near = 0.0, s_NearTheirs = 0.0;
+    int s_Errands = 0, s_Cut = 0;
+    int s_Noticed = 0, s_Deaf = 0;
+    double s_DeafTime = 0.0, s_Beside = 0.0, s_BesideWrong = 0.0;
     std::map<std::string, std::array<double, 8>> s_ByPlace;
 
     for (size_t i = 0; i < c_MapCount; ++i) {
@@ -472,6 +629,13 @@ TEST(Maps_EveryStartingPairStaysInSync) {
                 s_HandOvers += r.handOvers;
                 s_Near += r.nearTime;
                 s_NearTheirs += r.nearTheirs;
+                s_Errands += r.errands;
+                s_Cut += r.errandsCut;
+                s_Noticed += r.noticed;
+                s_Deaf += r.deaf;
+                s_DeafTime += r.deafTime;
+                s_Beside += r.besideTime;
+                s_BesideWrong += r.besideWrong;
                 auto& s_Row = s_ByPlace[LocationDisplayName(s_Folder)];
                 s_Row[0] += 1; s_Row[1] += r.bothRun; s_Row[2] += r.neitherRuns; s_Row[3] += r.apart; s_Row[4] += r.lifeApart;
                 s_Row[5] += r.placeApart; s_Row[6] += r.handOvers; s_Row[7] += r.Bad();
@@ -496,6 +660,10 @@ TEST(Maps_EveryStartingPairStaysInSync) {
 
     std::printf("    %.1f hours played, %.2f hand-overs per 100 NPC-minutes; an NPC right by one player was run by the other's game %.1f%% of the time\n", s_Played / 3600.0,
         s_NpcMinutes > 0 ? s_HandOvers * 100.0 / s_NpcMinutes : 0.0, s_Near > 0 ? s_NearTheirs * 100.0 / s_Near : 0.0);
+    std::printf("    %d guards sick or lured somewhere, %d of them (%.1f%%) taken off it halfway\n", s_Errands, s_Cut, s_Errands ? 100.0 * s_Cut / s_Errands : 0.0);
+    std::printf("    a guard had noticed one of the players all the way %d times; %d of them (%.1f%%) he couldn't act on it for over half a second (%.0f s in all)\n",
+        s_Noticed, s_Deaf, s_Noticed ? 100.0 * s_Deaf / s_Noticed : 0.0, s_DeafTime);
+    std::printf("    someone beside a fight was run by the game it wasn't in %.1f%% of the time (%.0f of %.0f s)\n", s_Beside > 0 ? 100.0 * s_BesideWrong / s_Beside : 0.0, s_BesideWrong, s_Beside);
     CHECK_MSG(s_Bad == 0, "%u sessions ended or ran out of step", s_Bad);
 }
 

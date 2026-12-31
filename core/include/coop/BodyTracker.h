@@ -33,6 +33,10 @@ struct BodyRecord {
     bool scanKnown = false;
     double scanAt = 0.0;
     double dragSeenAt = -100.0;
+    // Where it last lay still with nobody of ours at it: further off than that later, the game's own
+    // NPCs carried it there (guards who find a body bag it and take it away, sync fix 23).
+    Vec3 lay {};
+    bool layKnown = false;
 };
 
 // One body as the game has it this scan.
@@ -47,7 +51,7 @@ struct BodyScan {
     Vec3 local;                 // our 47
 };
 
-enum class BodyTold : uint8_t { Nothing, Rest, Moved, PutAway, TakenOut };
+enum class BodyTold : uint8_t { Nothing, Rest, Moved, PutAway, TakenOut, Carried };
 
 namespace BodyTuning {
 constexpr double fallTime = 4.0;        // a fall plays out in each game its own way: nothing told
@@ -58,6 +62,8 @@ constexpr float moving = 0.05f;         // further than this between scans: it m
 constexpr float dragReach = 2.5f;       // beside our 47
 constexpr float dragSpeed = 0.5f;       // m/s along with our 47: a drag
 constexpr double dragHold = 0.5;        // a drag seen lasts this long
+constexpr float carriedFar = 3.0f;      // from where it lay, untouched by us: NPCs took it there
+constexpr double carriedStill = 1.5;    // and still this long
 constexpr double handledLately = 15.0;  // put away this soon after our 47 had it: ours to tell
 constexpr double oursIsNewer = 10.0;    // the partner's word told again on one our 47 had this lately: ours stands
 constexpr float flungStep = 150.f;      // further than this between two scans: the physics flung it

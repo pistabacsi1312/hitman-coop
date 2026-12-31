@@ -27,6 +27,7 @@
 #include <timeapi.h>
 
 #include "../tests/FakeWorld.h"
+#include "coop/LiveSocket.h"
 #include "coop/RelaySocket.h"
 
 using namespace coop;
@@ -100,7 +101,7 @@ bool OpenHost(uint16_t p_Port, Link& p_Link, std::string& p_Error) {
         std::string s_RelayError;
 
         if (ResolveEndpoint(g_RelayServer, kDefaultRelayPort, s_Server, s_RelayError))
-            s_Relay = RelaySocket::Host(s_Server, s_RelayError);
+            s_Relay = RelaySocket::Host(s_Server, s_RelayError, &Now);
 
         if (!s_Relay)
             std::printf("Co-op server %s unavailable (%s); only direct connections will work.\n", g_RelayServer.c_str(),
@@ -110,7 +111,7 @@ bool OpenHost(uint16_t p_Port, Link& p_Link, std::string& p_Error) {
     if (s_Relay)
         p_Link.relay = s_Relay->State();
 
-    p_Link.socket = std::make_unique<MultiSocket>(std::move(s_Udp), std::move(s_Relay));
+    p_Link.socket = std::make_unique<MultiSocket>(LiveSocket::Over(std::move(s_Udp), &Now), std::move(s_Relay));
     return true;
 }
 
@@ -129,7 +130,7 @@ bool OpenJoin(const std::string& p_Target, Link& p_Link, std::string& p_Error) {
         if (!ResolveEndpoint(g_RelayServer, kDefaultRelayPort, s_Server, p_Error))
             return false;
 
-        auto s_Relay = RelaySocket::Join(s_Server, s_Code, p_Error);
+        auto s_Relay = RelaySocket::Join(s_Server, s_Code, p_Error, &Now);
 
         if (!s_Relay)
             return false;
@@ -149,7 +150,7 @@ bool OpenJoin(const std::string& p_Target, Link& p_Link, std::string& p_Error) {
     if (!s_Udp)
         return false;
 
-    p_Link.socket = std::move(s_Udp);
+    p_Link.socket = LiveSocket::Over(std::move(s_Udp), &Now);
     std::printf("Joining %s directly...\n", p_Link.host.ToString().c_str());
     return true;
 }

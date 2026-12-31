@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -26,13 +27,16 @@ struct RelayState {
 // (Endpoint::Relay), and the server forwards packets between them.
 class RelaySocket final : public IDatagramSocket {
 public:
-    static std::unique_ptr<RelaySocket> Host(const Endpoint& p_Server, std::string& p_Error);
-    static std::unique_ptr<RelaySocket> Join(const Endpoint& p_Server, const std::string& p_Code, std::string& p_Error);
+    // p_Clock: the session's; with one the line is read by a thread of its own (LiveSocket.h).
+    static std::unique_ptr<RelaySocket> Host(const Endpoint& p_Server, std::string& p_Error, std::function<double()> p_Clock = {});
+    static std::unique_ptr<RelaySocket> Join(const Endpoint& p_Server, const std::string& p_Code, std::string& p_Error, std::function<double()> p_Clock = {});
 
     bool SendTo(const Endpoint& p_To, const uint8_t* p_Data, size_t p_Size) override;
 
     // Also runs the relay's own timers (registration retries, keepalives), so call it regularly.
     int RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) override;
+
+    double LastArrival() const override { return m_Arrival; }
 
     // Shared, so it can still be read after the session drops the socket (for example to show
     // why it failed). Only touch it on the thread that ticks the session.
@@ -50,7 +54,8 @@ private:
     void HandleControl(uint8_t p_Type, const uint8_t* p_Body, size_t p_Size);
     void Fail(const std::string& p_Error);
 
-    std::unique_ptr<UdpSocket> m_Socket;
+    std::unique_ptr<IDatagramSocket> m_Socket;
+    double m_Arrival = -1.0;
     Endpoint m_Server;
     bool m_IsHost = false;
     std::string m_JoinCode;

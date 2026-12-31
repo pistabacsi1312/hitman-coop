@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
@@ -18,7 +19,14 @@ public:
         double loss = 0.0;
         double duplicate = 0.0;
         bool cut = false;
+        // What the line of each side carries (0: anything). More than that waits its turn, up to queue seconds of
+        // it, and beyond that is lost: a home connection's upload.
+        double kbps = 0.0;
+        double queue = 0.25;
     };
+
+    // How long a packet sent now by p_From would wait for the ones before it.
+    double Queued(const coop::Endpoint& p_From) const;
 
     explicit SimNetwork(uint32_t p_Seed) : m_Rng(p_Seed) {}
 
@@ -32,6 +40,10 @@ public:
     LinkConfig config;
     // Sees every datagram sent (lost ones too), for tests that look at the packets themselves.
     std::function<void(const coop::Endpoint& p_From, const uint8_t* p_Data, size_t p_Size)> tap;
+    // The sockets tell when each packet really came, and what the line is like, as those with a thread of their
+    // own do (LiveSocket.h). Off: as sockets read by the game's frames.
+    bool arrivals = false;
+    std::function<bool(const coop::Endpoint& p_At, coop::LineState& p_Out)> line;
     uint64_t delivered = 0;
     uint64_t dropped = 0;
 
@@ -46,12 +58,13 @@ private:
     };
 
     void Send(const coop::Endpoint& p_From, const coop::Endpoint& p_To, const uint8_t* p_Data, size_t p_Size);
-    int Receive(const coop::Endpoint& p_At, coop::Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity);
+    int Receive(const coop::Endpoint& p_At, coop::Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity, double* p_Arrival = nullptr);
 
     std::mt19937 m_Rng;
     double m_Now = 0.0;
     uint64_t m_Order = 0;
     std::map<uint64_t, std::vector<InFlight>> m_Queues; // keyed by destination endpoint
+    std::map<uint64_t, double> m_BusyUntil;             // each sender's line
 };
 
 class SimSocket final : public coop::IDatagramSocket {
@@ -64,12 +77,19 @@ public:
     }
 
     int RecvFrom(coop::Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) override {
-        return m_Net->Receive(m_Endpoint, p_From, p_Buffer, p_Capacity);
+        return m_Net->Receive(m_Endpoint, p_From, p_Buffer, p_Capacity, &m_Arrival);
     }
+
+    // As LiveSocket has it, if the test wants (see SimNetwork::arrivals).
+    double LastArrival() const override { return m_Net->arrivals ? m_Arrival : -1.0; }
+    void SetPeer(const coop::Endpoint& p_Peer) override { m_Peer = p_Peer; }
+    bool Line(coop::LineState& p_Out) const override { return m_Net->line && m_Peer != coop::Endpoint {} && m_Net->line(m_Endpoint, p_Out); }
 
 private:
     std::shared_ptr<SimNetwork> m_Net;
     coop::Endpoint m_Endpoint;
+    coop::Endpoint m_Peer {};
+    double m_Arrival = -1.0;
 };
 
 inline uint64_t EndpointKey(const coop::Endpoint& p_Endpoint) {
@@ -84,6 +104,11 @@ inline std::unique_ptr<coop::IDatagramSocket> SimNetwork::Open(coop::Endpoint p_
     return std::make_unique<SimSocket>(shared_from_this(), p_Endpoint);
 }
 
+inline double SimNetwork::Queued(const coop::Endpoint& p_From) const {
+    const auto s_It = m_BusyUntil.find(EndpointKey(p_From));
+    return s_It == m_BusyUntil.end() ? 0.0 : std::max(0.0, s_It->second - m_Now);
+}
+
 inline void SimNetwork::Send(const coop::Endpoint& p_From, const coop::Endpoint& p_To, const uint8_t* p_Data, size_t p_Size) {
     std::uniform_real_distribution<double> s_Unit(0.0, 1.0);
     std::uniform_real_distribution<double> s_Latency(config.minLatency, config.maxLatency);
@@ -96,15 +121,29 @@ inline void SimNetwork::Send(const coop::Endpoint& p_From, const coop::Endpoint&
         return;
     }
 
+    double s_Wait = 0.0;
+
+    if (config.kbps > 0.0) {
+        s_Wait = Queued(p_From);
+
+        if (s_Wait > config.queue) {
+            ++dropped;
+            return;
+        }
+
+        s_Wait += (p_Size + 28) * 8.0 / 1000.0 / config.kbps;
+        m_BusyUntil[EndpointKey(p_From)] = m_Now + s_Wait;
+    }
+
     const int s_Copies = s_Unit(m_Rng) < config.duplicate ? 2 : 1;
 
     for (int i = 0; i < s_Copies; ++i) {
         m_Queues[EndpointKey(p_To)].push_back(
-            { m_Now + s_Latency(m_Rng), m_Order++, p_From, std::vector<uint8_t>(p_Data, p_Data + p_Size) });
+            { m_Now + s_Wait + s_Latency(m_Rng), m_Order++, p_From, std::vector<uint8_t>(p_Data, p_Data + p_Size) });
     }
 }
 
-inline int SimNetwork::Receive(const coop::Endpoint& p_At, coop::Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) {
+inline int SimNetwork::Receive(const coop::Endpoint& p_At, coop::Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity, double* p_Arrival) {
     auto& s_Queue = m_Queues[EndpointKey(p_At)];
     size_t s_Best = s_Queue.size();
 
@@ -127,6 +166,10 @@ inline int SimNetwork::Receive(const coop::Endpoint& p_At, coop::Endpoint& p_Fro
 
     std::copy(s_Packet.data.begin(), s_Packet.data.end(), p_Buffer);
     p_From = s_Packet.from;
+
+    if (p_Arrival)
+        *p_Arrival = s_Packet.deliverAt;
+
     ++delivered;
     return static_cast<int>(s_Packet.data.size());
 }

@@ -65,8 +65,15 @@ bool String(const std::string& p_Json, const char* p_Key, std::string& p_Out) {
             continue;
         }
 
-        if (p_Json[i] == '"')
-            return true;
+        // The game writes a nickname's quotes as they are ("Spencer "The Hammer" Green", Whittleton Creek):
+        // only one with nothing but the text's own signs after it is the end. (Read up to the first, that
+        // NPC's death was matched with nobody: told late, and shown as "eliminated Spencer".)
+        if (p_Json[i] == '"') {
+            const size_t s_Next = p_Json.find_first_not_of(" \t\r\n", i + 1);
+
+            if (s_Next == std::string::npos || p_Json[s_Next] == ',' || p_Json[s_Next] == '}' || p_Json[s_Next] == ']' || p_Json[s_Next] == ':')
+                return true;
+        }
 
         p_Out += p_Json[i];
     }

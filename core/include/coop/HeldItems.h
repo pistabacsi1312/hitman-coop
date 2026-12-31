@@ -16,10 +16,15 @@ namespace coop {
 std::string JoinHeld(const std::string& p_Repo, int p_Kind);
 void SplitHeld(const std::string& p_Text, std::string& p_Repo, int& p_Kind);
 
+// A briefcase (or a suitcase, a bag: carried, never pocketed): out of the hand it lies somewhere, so the
+// stand-in's goes instead of being kept for the next draw.
+bool GoesWhenPutDown(const std::string& p_Held);
+
 namespace HeldTuning {
 constexpr double giveUpAfter = 5.0;       // asked and never came: given up, counted as can't be made
 constexpr double triedAgainAfter = 30.0;  // their very item (or a stand-in that failed) tried again
 constexpr double lookAgainAfter = 2.0;    // nothing of its kind here: looked for again
+constexpr double caseGoesAfter = 0.6;      // a case gone from the partner's hand this long: taken off the stand-in
 constexpr double answerWithoutEntry = 10.0; // its answer came with nothing to attach to: asked again
 }
 

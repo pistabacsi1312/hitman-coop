@@ -17,7 +17,12 @@ namespace coop {
 // 16: NPC poses carry only the bones that changed (MsgNpcPose); item and body rest places.
 // 19: 0.15.0 (Steam addresses, NPC ownership ranges, deaths told by the game that killed): 0.14.0 can't
 //     join it (it would share NPCs by other rules), and updates itself.
-constexpr uint32_t kProtocolVersion = 19;
+// 21: a player's skeleton as what changed since a pose the partner has (MsgPoseDelta), 64 acks in a packet's
+//     head, questions and answers of the network threads (LiveSocket): sync fix 29.
+constexpr uint32_t kProtocolVersion = 21;
+
+// The unit of the times positions and poses carry (stamp): since protocol 21, milliseconds before.
+constexpr double kStampsPerSecond = 10000.0;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
@@ -59,6 +64,7 @@ enum class MsgType : uint8_t {
     PlayerState,
     NpcCheck,
     NpcClaim,
+    PoseDelta,
     Count,
 };
 
@@ -112,11 +118,18 @@ enum NpcFlags : uint8_t {
     NpcFlag_Pacified = 1 << 1,
 };
 
+constexpr uint8_t kNoticedUnknown = 255;
+
 struct NpcState {
     uint64_t id = 0; // entity id from the scene template, identical on both machines for the same scene
     Transform xf;
     uint8_t flags = 0;
     uint8_t tension = 0; // its own alert level (EGameTension) in the lister's game; not sent
+    // What the lister's game itself says its eyes make of the lister's 47 (sync fix 27; not sent): how far it has
+    // noticed them (0 to 100, all the way: it reacts), and whether it has them in sight at all. The game works
+    // this out for every NPC, a puppet too. kNoticedUnknown: a world that can't tell.
+    uint8_t noticed = kNoticedUnknown;
+    bool seesUs = false;
 
     bool Alive() const { return (flags & NpcFlag_Alive) != 0; }
 };
@@ -168,6 +181,12 @@ struct MsgNpcClaim {
     // it if it sees the host's 47 too and the host is nearer. Sent as one more byte, only when set
     // (a claim without it reads as before).
     bool bySight = false;
+    // How much that means to it (Session::Sight_*, 1 to 3): it only sees them; it is noticing them; it has. Sent
+    // in the same byte (1 calm as before, 3 and 4 the others).
+    uint8_t sight = 1;
+    // It is on an errand in the client's game (sick, lured somewhere: Session::NpcErrand). The host keeps
+    // one that is on an errand in its own game. The same extra byte, 2.
+    bool errand = false;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -185,7 +204,7 @@ struct MsgSceneReady {
 
 struct MsgAvatarState {
     uint32_t epoch = 0;
-    uint32_t timeMs = 0; // sender clock
+    uint32_t stamp = 0; // sender clock, kStampsPerSecond
     Transform xf;
 
     void Write(ByteWriter& w) const;
@@ -195,7 +214,7 @@ struct MsgAvatarState {
 // The sender's 47's skeleton pose, sent unreliably at the avatar rate.
 struct MsgPose {
     uint32_t epoch = 0;
-    uint32_t timeMs = 0; // sender clock, same as MsgAvatarState
+    uint32_t stamp = 0; // sender clock, same as MsgAvatarState
     Pose pose;
 
     void Write(ByteWriter& w) const;
@@ -221,7 +240,7 @@ struct MsgVictimPose {
 // until the next full one (sent every couple of seconds, and whenever an NPC is new to the sender).
 struct MsgNpcPose {
     uint32_t epoch = 0;
-    uint32_t timeMs = 0;
+    uint32_t stamp = 0;
     uint64_t id = 0;
     bool full = true;
     uint16_t boneCount = 0;         // the whole skeleton's
@@ -231,6 +250,25 @@ struct MsgNpcPose {
 
     // Lays this over p_Base (the receiver's last full pose of this NPC). False if it can't be.
     bool ApplyTo(Pose& p_Base) const;
+
+    void Write(ByteWriter& w) const;
+    bool Read(ByteReader& r);
+};
+
+// The sender's own skeleton, as MsgPose, but only the bones that turned since one the partner is known to have
+// (the packet it went in was acked): a fifth of the size, so it can go twice as often for less, and nothing a lost
+// packet takes with it is missed: each stands on a pose that arrived. Whole ones until there is one, and now and then.
+struct MsgPoseDelta {
+    uint32_t epoch = 0;
+    uint32_t stamp = 0;
+    uint8_t number = 0; // this pose's own, counting up
+    uint8_t base = 0;   // the one it stands on (not full)
+    bool full = true;
+    Pose pose;          // as the receiver will have it. Reading a delta leaves the unchanged bones to Lay()
+    std::vector<uint8_t> changed; // one bit a bone
+
+    // Fills in the bones that didn't change. False if p_Base isn't of the same skeleton.
+    bool Lay(const Pose& p_Base);
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -246,7 +284,7 @@ struct MsgOutfit {
 struct MsgNpcSnapshot {
     uint32_t epoch = 0;
     uint32_t tick = 0;
-    uint32_t timeMs = 0; // sender clock, for playing it back smoothly
+    uint32_t stamp = 0; // sender clock, for playing it back smoothly
     std::vector<NpcState> npcs;
 
     void Write(ByteWriter& w) const;

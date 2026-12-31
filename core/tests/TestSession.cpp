@@ -1,10 +1,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <thread>
 
 #include "FakeWorld.h"
 #include "SimNetwork.h"
 #include "TestFramework.h"
+#include "coop/LiveSocket.h"
 #include "coop/Session.h"
 
 using namespace coop;
@@ -419,6 +422,41 @@ TEST(Session_HostKillReplicatesToClient) {
     CHECK(!d.clientWorld.npcs[0x1005].Alive());
     CHECK(d.clientWorld.killCalls[0x1005] == 1);
     CHECK(d.clientWorld.npcs[0x1006].Alive());
+}
+
+// A thrown knife's victim (sync fix 23): the game's own Kill event says who died, so the partner's falls at
+// once. One nobody vouches for still waits, as before.
+TEST(Session23_ProvenKillIsToldAtOnce) {
+    for (const bool s_ByHost : { true, false }) {
+        double s_Took[2] {};
+
+        for (const bool s_Proven : { false, true }) {
+            Duo d(17);
+            d.HostLoads(c_Miami, 20);
+            d.ClientLoads(c_Miami, 20, 0.f);
+            d.Start();
+            REQUIRE(d.StepUntilSynced(2.0));
+            d.Step(0.5);
+            auto& s_Killer = s_ByHost ? d.hostWorld : d.clientWorld;
+            auto& s_Other = s_ByHost ? d.clientWorld : d.hostWorld;
+
+            if (s_Proven)
+                s_Killer.provenKills.insert(0x1007);
+
+            s_Killer.npcs[0x1007].flags &= ~NpcFlag_Alive;
+
+            for (int i = 0; i < 200 && s_Other.npcs[0x1007].Alive(); ++i) {
+                d.Step(0.01);
+                s_Took[s_Proven] += 0.01;
+            }
+
+            CHECK(!s_Other.npcs[0x1007].Alive());
+            CHECK(s_Other.killCalls[0x1007] == 1);
+        }
+
+        std::printf("    killed by the %s: seen by the partner after %.2f s, %.2f with the game's word for it\n", s_ByHost ? "host" : "client", s_Took[0], s_Took[1]);
+        CHECK_MSG(s_Took[1] < 0.12 && s_Took[1] < s_Took[0] - 0.1, "%.2f s", s_Took[1]);
+    }
 }
 
 TEST(Session_ClientKillIsMadeOfficialByHost) {
@@ -4243,4 +4281,856 @@ TEST(Pose15_FirstMoveAfterStandingStillIsntAJump) {
 
     CHECK_MSG(s_Worst < s_A * 2.f * 0.28f, "%.0f%% of a move in one frame", s_Worst / (s_A * 2.f) * 100.f);
     printf("    worst: %.0f%% of a move in one frame\n", s_Worst / (s_A * 2.f) * 100.f);
+}
+
+// ---- 0.15.0 sync fix 26: a guard who is sick or was lured walks to one place ----------------------------
+// Berlin, 29 December: a guard on his way to a noise in the host's game was handed to the client's halfway
+// ("busy in both games"), where he knew of no noise, and turned back.
+namespace {
+// Steps the duo with the guard on an errand in the host's game (or the client's), looked at twice a second.
+// Returns for how many steps the other game ran him.
+int ErrandOn(Duo& d, uint64_t p_Id, bool p_InHosts, bool p_Sick, double p_Seconds) {
+    int s_Other = 0;
+    double s_Next = d.t;
+
+    for (const double s_End = d.t + p_Seconds; d.t < s_End;) {
+        if (d.t >= s_Next) {
+            Session& s_Session = p_InHosts ? d.host : d.client;
+
+            // (The game only says so of one its AI runs.)
+            if (!(p_InHosts ? d.hostWorld : d.clientWorld).puppets.count(p_Id))
+                s_Session.NpcErrand(p_Id, p_Sick, d.t);
+
+            s_Next = d.t + 0.5;
+        }
+
+        d.Step(0.1, false);
+        s_Other += (p_InHosts ? d.clientWorld : d.hostWorld).puppets.count(p_Id) ? 0 : 1;
+    }
+
+    return s_Other;
+}
+
+// Where he stands, and p_Ahead m in front of him (behind him: below 0). He looks along +X.
+Vec3 FromGuard(Duo& d, float p_Ahead) { return d.hostWorld.npcs[0x1000].xf.pos + Vec3 { p_Ahead, 0.f, 0.f }; }
+
+// The guard at 0x1000 stands still; the host p_Host m in front of him, the client p_Client m.
+void ErrandSetup(Duo& d, float p_Host, float p_Client) {
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.npcs[0x1000].xf.rot = d.clientWorld.npcs[0x1000].xf.rot = c_FacingPlusX;
+    d.clientWorld.npcs[0x1000].xf.pos = d.hostWorld.npcs[0x1000].xf.pos;
+    d.hostWorld.player.pos = FromGuard(d, p_Host);
+    d.clientWorld.player.pos = FromGuard(d, p_Client);
+    d.Start();
+    const double s_End = d.t + 2.0;
+
+    while (d.t < s_End && !(d.host.Status().synced && d.client.Status().synced))
+        d.Step(0.05, false);
+
+    d.Step(3.0, false);
+}
+}
+
+TEST(Errand26_LuredGuardStaysInTheGameHeWasLuredIn) {
+    Duo d(261);
+    ErrandSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    REQUIRE(d.clientWorld.puppets.count(0x1000));
+    CHECK(ErrandOn(d, 0x1000, true, false, 2.0) == 0);
+
+    // The client, trespassing with a gun out, comes into his sight 15 m off: he goes on to where he was lured.
+    d.clientWorld.player.pos = FromGuard(d, 15.f);
+    d.client.SetLocalPlayerState(GunOut());
+    const int s_Theirs = ErrandOn(d, 0x1000, true, false, 12.0);
+    CHECK_MSG(s_Theirs == 0, "the client's game ran a guard lured in the host's for %d steps", s_Theirs);
+
+    // Right in front of him he can't miss them: the client's game, where he can spot them.
+    d.clientWorld.player.pos = FromGuard(d, 5.f);
+    ErrandOn(d, 0x1000, true, false, 3.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000), "a lured guard was blind to the armed client in his face");
+}
+
+TEST(Errand26_WhenItIsOverHeIsAnyonesAgain) {
+    Duo d(262);
+    ErrandSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    ErrandOn(d, 0x1000, true, true, 5.0);
+    d.clientWorld.player.pos = FromGuard(d, 15.f);
+    d.client.SetLocalPlayerState(GunOut());
+    CHECK(ErrandOn(d, 0x1000, true, true, 5.0) == 0);
+    d.Step(8.0, false);
+    CHECK(!d.clientWorld.puppets.count(0x1000)); // he sees the client, and nothing keeps him
+}
+
+TEST(Errand26_SickOnesFinishThatFirst) {
+    Duo d(263);
+    ErrandSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    ErrandOn(d, 0x1000, true, true, 1.0);
+    d.clientWorld.player.pos = FromGuard(d, 3.f);
+    d.client.SetLocalPlayerState(GunOut());
+    const int s_Theirs = ErrandOn(d, 0x1000, true, true, 12.0);
+    CHECK_MSG(s_Theirs == 0, "a guard sick in the host's game was run by the client's for %d steps", s_Theirs);
+
+    // Unless the client's 47 is after him (hit him): then he is theirs, whatever he was doing.
+    d.client.ClaimNpc(0x1000, d.t);
+    d.Step(0.5, false);
+    CHECK(!d.clientWorld.puppets.count(0x1000) && d.hostWorld.puppets.count(0x1000));
+}
+
+// The other way round, with the host standing by: it was the host's by distance alone.
+TEST(Errand26_TheClientsErrandGoesOnToo) {
+    for (const bool s_Sick : { false, true }) {
+        Duo d(264);
+        ErrandSetup(d, 70.f, 8.f);
+        REQUIRE(d.host.Status().synced);
+        REQUIRE(!d.clientWorld.puppets.count(0x1000));
+        CHECK(ErrandOn(d, 0x1000, false, s_Sick, 2.0) == 0);
+
+        d.hostWorld.player.pos = FromGuard(d, 3.f);
+        d.clientWorld.player.pos = FromGuard(d, 30.f);
+        int s_Ours = ErrandOn(d, 0x1000, false, s_Sick, 10.0);
+        CHECK_MSG(s_Ours == 0, "the host's game ran a guard on an errand in the client's for %d steps", s_Ours);
+
+        // An event about him in the host's game (his puppet there takes part in it) changes nothing...
+        d.host.ClaimNpc(0x1000, d.t, 40.0, "is in our game's Investigate_Curious");
+        s_Ours = ErrandOn(d, 0x1000, false, s_Sick, 5.0);
+        CHECK_MSG(s_Ours == 0, "an event in the host's game took a guard on an errand in the client's (%d steps)", s_Ours);
+
+        // ...and once he is done he goes back to the host, who stands beside him.
+        d.Step(20.0, false);
+        CHECK(d.clientWorld.puppets.count(0x1000));
+    }
+}
+
+// Both games lure him: one of them goes on, and never both at once for long.
+TEST(Errand26_LuredInBothGames) {
+    Duo d(265);
+    ErrandSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    int s_Both = 0;
+
+    for (int i = 0; i < 200; ++i) {
+        if (i % 5 == 0) {
+            d.host.NpcErrand(0x1000, false, d.t);
+            d.client.NpcErrand(0x1000, false, d.t); // a puppet there: not its to say
+        }
+
+        d.Step(0.1, false);
+        s_Both += !d.clientWorld.puppets.count(0x1000) && !d.hostWorld.puppets.count(0x1000) ? 1 : 0;
+    }
+
+    CHECK_MSG(s_Both == 0, "both games ran him for %d steps", s_Both);
+    CHECK(d.clientWorld.puppets.count(0x1000));
+}
+
+// A state that never ends doesn't keep a guard in one game for good.
+TEST(Errand26_NotForEver) {
+    Duo d(266);
+    ErrandSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    ErrandOn(d, 0x1000, true, true, 2.0);
+    d.clientWorld.player.pos = FromGuard(d, 12.f);
+    d.client.SetLocalPlayerState(GunOut());
+    CHECK(ErrandOn(d, 0x1000, true, true, 60.0) == 0);
+    ErrandOn(d, 0x1000, true, true, 75.0);
+    CHECK_MSG(!d.clientWorld.puppets.count(0x1000), "still kept in the host's game after more than two minutes");
+
+    // Nor one nobody would notice, and that by distance alone is the other's.
+    Duo e(267);
+    ErrandSetup(e, -70.f, 90.f);
+    REQUIRE(e.host.Status().synced);
+    ErrandOn(e, 0x1000, true, true, 2.0);
+    e.clientWorld.player.pos = FromGuard(e, -5.f);
+    CHECK(ErrandOn(e, 0x1000, true, true, 60.0) == 0);
+    ErrandOn(e, 0x1000, true, true, 75.0);
+    CHECK(!e.clientWorld.puppets.count(0x1000));
+}
+
+TEST(Errand26_ClaimSaysSo) {
+    MsgNpcClaim s_Claim { 7, 0x1234, 50 }, s_Read;
+    s_Claim.errand = true;
+    CHECK(Decode(Encode(s_Claim), s_Read) && s_Read.errand && !s_Read.bySight && s_Read.tenths == 50);
+    s_Claim.errand = false;
+    s_Claim.bySight = true;
+    CHECK(Decode(Encode(s_Claim), s_Read) && !s_Read.errand && s_Read.bySight);
+    s_Claim.bySight = false;
+    CHECK(Decode(Encode(s_Claim), s_Read) && !s_Read.errand && !s_Read.bySight);
+}
+
+// ---- 0.15.0 sync fix 27: who notices whom, from the game's own eyes ------------------------------------
+// "make sure that we make the spotting and the behaviour of the guards and npcs or targets good".
+namespace {
+// Both games can tell what their NPCs see (FakeWorld::eyes); set by hand here, not worked out.
+void EyesSetup(Duo& d, float p_Host, float p_Client) {
+    d.hostWorld.eyes = d.clientWorld.eyes = true;
+    // One far off in each sees its player all the time and doesn't mind: the eyes are known to work.
+    d.hostWorld.noticed[0x1009] = d.clientWorld.noticed[0x1009] = { 0.f, true };
+    ErrandSetup(d, p_Host, p_Client);
+}
+
+void Notices(FakeWorld& p_World, float p_Much, bool p_Sees = true, uint64_t p_Id = 0x1000) { p_World.noticed[p_Id] = { p_Much, p_Sees }; }
+bool ClientRuns(Duo& d, uint64_t p_Id = 0x1000) { return !d.clientWorld.puppets.count(p_Id) && d.hostWorld.puppets.count(p_Id); }
+bool HostRuns(Duo& d, uint64_t p_Id = 0x1000) { return d.clientWorld.puppets.count(p_Id) && !d.hostWorld.puppets.count(p_Id); }
+}
+
+// A guard starts to notice the client from 33 m, off to the side: no distance or angle would have said so.
+TEST(Eyes27_WhomHeStartsToNoticeRunsHim) {
+    Duo d(271);
+    EyesSetup(d, -14.f, 33.f);
+    REQUIRE(d.host.Status().synced);
+    d.clientWorld.player.pos = FromGuard(d, 0.f) + Vec3 { 5.f, 0.f, 32.f };
+    d.Step(1.0, false);
+    REQUIRE(HostRuns(d));
+    Notices(d.clientWorld, 0.1f);
+    d.Step(0.3, false);
+    CHECK_MSG(ClientRuns(d), "a guard noticing the client can't act on it");
+    CHECK(HasLogLine(d.clientWorld, "by the game's own eyes"));
+}
+
+// One that sees the client and doesn't mind them is left alone from 8 m on, however well he faces them.
+TEST(Eyes27_OneWhoDoesntMindStaysWhereHeIs) {
+    Duo d(272);
+    EyesSetup(d, -14.f, 11.f);
+    REQUIRE(d.host.Status().synced);
+    REQUIRE(HostRuns(d));
+    Notices(d.clientWorld, 0.f);
+    d.Step(6.0, false);
+    CHECK_MSG(HostRuns(d), "handed over for seeing a client he doesn't mind");
+    // Close up he may greet or warn them.
+    d.clientWorld.player.pos = FromGuard(d, 7.5f);
+    d.Step(1.0, false);
+    CHECK_MSG(ClientRuns(d), "close up he can't do anything about the client");
+}
+
+// And one who doesn't see them at all isn't handed over for standing in front of him (through a crowd, a window blind).
+TEST(Eyes27_NotSeenIsNotSeen) {
+    Duo d(273);
+    EyesSetup(d, -14.f, 15.f);
+    REQUIRE(d.host.Status().synced);
+    d.client.SetLocalPlayerState(GunOut());
+    Notices(d.clientWorld, 0.f, false);
+    d.Step(6.0, false);
+    CHECK_MSG(HostRuns(d), "handed over by distance and angle, though the game says he doesn't see them");
+    // He sees them, gun out: at once, though the game doesn't count it as noticing yet.
+    Notices(d.clientWorld, 0.f, true);
+    d.Step(0.3, false);
+    CHECK(ClientRuns(d));
+}
+
+// He sees both: the one he has noticed, whoever is nearer; then as near as makes no difference, he stays.
+TEST(Eyes27_TheOneHeMindsMore) {
+    Duo d(274);
+    EyesSetup(d, 5.f, 20.f);
+    REQUIRE(d.host.Status().synced);
+    Notices(d.hostWorld, 0.f);
+    Notices(d.clientWorld, 0.f);
+    d.Step(3.0, false);
+    REQUIRE(HostRuns(d));
+    Notices(d.clientWorld, 0.3f);
+    d.Step(0.4, false);
+    CHECK_MSG(ClientRuns(d), "noticing the client, he stays the nearer host's");
+
+    // The host too, but not as far as he has noticed the client.
+    d.Step(3.0, false);
+    Notices(d.clientWorld, 1.f);
+    Notices(d.hostWorld, 0.5f);
+    d.Step(12.0, false);
+    CHECK_MSG(ClientRuns(d), "the one he has only started to notice took him off the one he has noticed");
+
+    // Both all the way: the nearer one, the host.
+    Notices(d.hostWorld, 1.f);
+    d.Step(2.0, false);
+    CHECK(HostRuns(d));
+
+    // And once he doesn't notice the host any more, the client's again soon, not when the host's 10 s run out.
+    Notices(d.hostWorld, 0.f, false);
+    d.Step(3.0, false);
+    CHECK_MSG(ClientRuns(d), "kept for a host he has lost sight of");
+}
+
+// The client's game tells the host when he stops noticing them, too.
+TEST(Eyes27_TheHostHearsWhenItIsOver) {
+    Duo d(275);
+    EyesSetup(d, 6.f, 15.f);
+    REQUIRE(d.host.Status().synced);
+    Notices(d.hostWorld, 0.f);
+    Notices(d.clientWorld, 1.f);
+    d.Step(1.0, false);
+    REQUIRE(ClientRuns(d));
+    Notices(d.clientWorld, 0.f, false);
+    Notices(d.hostWorld, 0.4f);
+    d.Step(2.6, false);
+    CHECK_MSG(HostRuns(d), "the host still thinks he has noticed the client");
+}
+
+// Whatever the eyes are read from isn't there (another build of the game): they see nothing, ever. By distance and angle, then.
+TEST(Eyes27_BackToDistanceIfTheyNeverSee) {
+    Duo d(276);
+    d.hostWorld.eyes = d.clientWorld.eyes = true;
+    ErrandSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    d.clientWorld.player.pos = FromGuard(d, 15.f);
+    d.client.SetLocalPlayerState(GunOut());
+    d.Step(1.0, false);
+    CHECK_MSG(ClientRuns(d), "not even by distance and angle while the eyes aren't known to work");
+    d.Step(15.0, false);
+    CHECK(HasLogLine(d.clientWorld, "going by distance and angle"));
+    CHECK(ClientRuns(d));
+
+    // They do see, after all: by them from there on.
+    d.hostWorld.player.pos = FromGuard(d, -6.f);
+    d.Step(3.0, false);
+    REQUIRE(ClientRuns(d));
+    Notices(d.clientWorld, 0.f, true, 0x1009);
+    d.Step(60.0, false);
+    CHECK_MSG(HostRuns(d), "still by distance and angle once the eyes work");
+}
+
+// A guard fighting the client: those round him take part, though the host stands beside one of them.
+TEST(Eyes27_AFightDrawsInThoseBesideIt) {
+    Duo d(277);
+    EyesSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    // 0x1001 fights the client, in the client's game; 0x1000 is 15 m off, 0x1002 25 m.
+    const Vec3 s_At = FromGuard(d, 15.f);
+    const auto s_Put = [&](uint64_t p_Id, const Vec3& p_Pos) { d.hostWorld.npcs[p_Id].xf.pos = d.clientWorld.npcs[p_Id].xf.pos = p_Pos; };
+    s_Put(0x1001, s_At);
+    s_Put(0x1002, s_At + Vec3 { 0.f, 0.f, 25.f });
+    d.clientWorld.player.pos = s_At + Vec3 { 3.f, 0.f, 0.f };
+    d.hostWorld.player.pos = FromGuard(d, -5.f);
+    Notices(d.clientWorld, 1.f, true, 0x1001);
+    Notices(d.hostWorld, 0.f); // (he sees the host, who is doing nothing)
+    d.Step(3.0, false);
+    s_Put(0x1001, s_At); // (handed over the moment he was put there, he went back to where he had been)
+    d.Step(1.0, false);
+    REQUIRE(ClientRuns(d, 0x1001));
+    REQUIRE(Distance(d.hostWorld.npcs[0x1001].xf.pos, s_At) < 0.5f);
+    REQUIRE(HostRuns(d));
+    REQUIRE(HostRuns(d, 0x1002));
+
+    // Searching isn't a fight.
+    d.clientWorld.alerts = { { 0x1001, 4 } };
+    d.Step(3.0, false);
+    CHECK(HostRuns(d));
+
+    d.clientWorld.alerts = { { 0x1001, 8 } };
+    d.Step(1.2, false);
+    CHECK_MSG(ClientRuns(d), "a guard 15 m from the fight takes no part in it");
+    CHECK_MSG(HostRuns(d, 0x1002), "one 25 m off does");
+    CHECK(HasLogLine(d.hostWorld, "beside a fight in the client's game"));
+
+    // It is over: he stays a while, then it's who he sees again.
+    d.clientWorld.alerts.clear();
+    d.Step(7.0, false);
+    CHECK_MSG(ClientRuns(d), "handed back the moment the fight was over");
+    d.Step(8.0, false);
+    CHECK_MSG(HostRuns(d), "never handed back");
+}
+
+// Not one who is noticing the host, nor one in a fight of his own, and one between two fights stays.
+TEST(Eyes27_AFightDoesntTakeThoseBusyWithTheOther) {
+    Duo d(278);
+    EyesSetup(d, -5.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    const Vec3 s_At = FromGuard(d, 15.f);
+    const auto s_Put = [&](uint64_t p_Id, const Vec3& p_Pos) { d.hostWorld.npcs[p_Id].xf.pos = d.clientWorld.npcs[p_Id].xf.pos = p_Pos; };
+    s_Put(0x1001, s_At);
+    s_Put(0x1002, FromGuard(d, -12.f));
+    d.clientWorld.player.pos = s_At + Vec3 { 3.f, 0.f, 0.f };
+    Notices(d.clientWorld, 1.f, true, 0x1001);
+    Notices(d.hostWorld, 0.4f);
+    d.Step(3.0, false);
+    s_Put(0x1001, s_At);
+    d.clientWorld.alerts = { { 0x1001, 8 } };
+    d.Step(5.0, false);
+    REQUIRE(ClientRuns(d, 0x1001));
+    REQUIRE(Distance(d.hostWorld.npcs[0x1001].xf.pos, s_At) < 0.5f);
+    CHECK_MSG(HostRuns(d), "taken into the client's fight while he is noticing the host");
+
+    // He isn't any more, but the host has a fight beside him too.
+    Notices(d.hostWorld, 0.f, false);
+    d.hostWorld.npcs[0x1002].tension = 8;
+    d.Step(15.0, false);
+    CHECK_MSG(HostRuns(d), "taken out of the fight beside him into the other");
+    CHECK(HostRuns(d, 0x1002));
+    d.hostWorld.npcs[0x1002].tension = 1;
+    d.Step(3.0, false);
+    CHECK(ClientRuns(d));
+}
+
+// The client's game claimed him for 40 s and they have long gone; he has noticed the host.
+TEST(Eyes27_AnOldClaimDoesntHoldHim) {
+    Duo d(279);
+    EyesSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    d.client.ClaimNpc(0x1000, d.t, 40.0, "is in our game's Spotted");
+    d.Step(1.0, false);
+    REQUIRE(ClientRuns(d));
+    Notices(d.hostWorld, 1.f);
+    d.Step(1.5, false);
+    CHECK_MSG(d.hostWorld.puppets.count(0x1000), "taken off the client a moment after their game claimed him");
+    d.Step(6.0, false);
+    CHECK_MSG(!d.hostWorld.puppets.count(0x1000), "he stands in front of the host he has noticed, waiting out the client's claim");
+
+    // One still fighting them there stays there.
+    Duo e(280);
+    EyesSetup(e, -14.f, 60.f);
+    REQUIRE(e.host.Status().synced);
+    e.client.ClaimNpc(0x1000, e.t, 40.0, "is in our game's Spotted");
+    e.clientWorld.npcs[0x1000].tension = 8;
+    e.clientWorld.alerts = { { 0x1000, 8 } };
+    e.Step(1.0, false);
+    Notices(e.hostWorld, 1.f);
+    e.Step(12.0, false);
+    CHECK(ClientRuns(e));
+}
+
+// A lured guard goes on to where he was lured, unless he has noticed the other player all the way.
+TEST(Eyes27_ALuredGuardWhoHasNoticedSomeone) {
+    Duo d(281);
+    EyesSetup(d, -14.f, 60.f);
+    REQUIRE(d.host.Status().synced);
+    ErrandOn(d, 0x1000, true, false, 2.0);
+    d.clientWorld.player.pos = FromGuard(d, 15.f);
+    d.client.SetLocalPlayerState(GunOut());
+    Notices(d.clientWorld, 0.5f);
+    CHECK(ErrandOn(d, 0x1000, true, false, 5.0) == 0);
+    Notices(d.clientWorld, 1.f);
+    ErrandOn(d, 0x1000, true, false, 2.0);
+    CHECK_MSG(ClientRuns(d), "lured, he is blind to a client he has noticed");
+}
+
+TEST(Eyes27_TheClaimSaysHowMuch) {
+    for (uint8_t s_Much = 1; s_Much <= 3; ++s_Much) {
+        MsgNpcClaim s_Claim { 7, 0x1234, 50 }, s_Read;
+        s_Claim.bySight = true;
+        s_Claim.sight = s_Much;
+        CHECK(Decode(Encode(s_Claim), s_Read) && s_Read.bySight && !s_Read.errand && s_Read.sight == s_Much);
+    }
+
+    MsgNpcClaim s_Claim { 7, 0x1234, 50 }, s_Read;
+    s_Claim.errand = true;
+    CHECK(Decode(Encode(s_Claim), s_Read) && s_Read.errand && !s_Read.bySight);
+    auto s_Bytes = Encode(s_Claim);
+    s_Bytes.back() = 5;
+    CHECK(!Decode(s_Bytes, s_Read));
+}
+
+// ---- 0.15.0 sync fix 29: the connection itself -----------------------------------------------------------
+namespace {
+// A skeleton in motion: every bone swings in its own time, a third of them stand still.
+Pose Swinging(double t) {
+    Pose p;
+    p.pelvisPos = { 0.f, 0.f, 0.95f + 0.02f * static_cast<float>(std::sin(t * 6.0)) };
+
+    for (int i = 0; i < 231; ++i) {
+        const float a = i % 3 == 0 ? 0.2f : 0.35f * static_cast<float>(std::sin(t * (2.0 + (i % 7) * 0.4) + i));
+        p.rotations.push_back({ std::sin(a), 0.f, 0.f, std::cos(a) });
+    }
+
+    return p;
+}
+
+// How far p_Shown is from how the skeleton was at the time that fits it best, within the last p_Back s.
+float FurthestBone(const Pose& p_Shown, double p_Now, double p_Back) {
+    float s_Best = 10.f;
+
+    for (double t = p_Now - p_Back; t <= p_Now + 0.02; t += 0.005) {
+        const Pose s_Was = Swinging(t);
+        float s_Worst = 0.f;
+
+        for (size_t i = 0; i < s_Was.rotations.size() && s_Worst < s_Best; ++i)
+            s_Worst = std::max(s_Worst, AngleBetween(p_Shown.rotations[i], s_Was.rotations[i]));
+
+        s_Best = std::min(s_Best, s_Worst);
+    }
+
+    return s_Best;
+}
+}
+
+// A player's skeleton goes as what changed since one the partner has. Whatever the line loses, doubles or swaps, what is
+// shown is always the skeleton as it was a moment ago, never a mix.
+TEST(Link29_PartnersSkeletonIsNeverAMix) {
+    for (int s_Case = 0; s_Case < 4; ++s_Case) {
+        Duo d(2920 + s_Case);
+        d.net->config = s_Case == 0 ? SimNetwork::LinkConfig { 0.001, 0.002 } : s_Case == 1 ? SimNetwork::LinkConfig { 0.02, 0.05, 0.05, 0.05 } :
+            s_Case == 2 ? SimNetwork::LinkConfig { 0.06, 0.16, 0.25, 0.1 } : SimNetwork::LinkConfig { 0.15, 0.40, 0.10, 0.0 };
+        d.HostLoads(c_Miami, 4);
+        d.ClientLoads(c_Miami, 4, 0.f);
+        d.Start();
+        REQUIRE(d.StepUntilSynced(8.0));
+        d.hostWorld.pose = Swinging(d.t);
+        d.onStep = [&](double t) { d.hostWorld.pose = Swinging(t); };
+        d.Step(3.0, false);
+        float s_Worst = 0.f;
+
+        for (int i = 0; i < 600; ++i) {
+            d.Step(d.dt, false);
+            REQUIRE(d.clientWorld.remotePose.rotations.size() == 231);
+
+            if (i % 7 == 0)
+                s_Worst = std::max(s_Worst, FurthestBone(d.clientWorld.remotePose, d.t, 1.2));
+        }
+
+        // (Between two poses 33 ms and more apart it cuts the corner a little.)
+        CHECK_MSG(s_Worst < (s_Case == 3 ? 0.20f : 0.12f), "case %d: a bone %.2f rad off", s_Case, s_Worst);
+    }
+}
+
+// Standing still costs next to nothing, and the skeleton is right all the same.
+TEST(Link29_AStillSkeletonCostsLittle) {
+    double s_Kbps[2];
+
+    for (int s_Moves = 0; s_Moves < 2; ++s_Moves) {
+        Duo d(2925);
+        d.net->config = { 0.01, 0.015 };
+        d.HostLoads(c_Miami, 0);
+        d.ClientLoads(c_Miami, 0, 0.f);
+        d.Start();
+        REQUIRE(d.StepUntilSynced(4.0));
+        d.hostWorld.pose = Swinging(1.0);
+        d.onStep = [&](double t) {
+            if (s_Moves)
+                d.hostWorld.pose = Swinging(t);
+        };
+        d.Step(2.0, false);
+        const uint64_t s_From = d.host.Status().stats.bytesSent;
+        d.Step(10.0, false);
+        s_Kbps[s_Moves] = (d.host.Status().stats.bytesSent - s_From) * 8.0 / 10000.0;
+
+        if (!s_Moves)
+            CHECK(FurthestBone(d.clientWorld.remotePose, 1.0, 0.01) < 0.01f);
+    }
+
+    CHECK_MSG(s_Kbps[0] < s_Kbps[1] * 0.35, "%.0f kbit/s still, %.0f moving", s_Kbps[0], s_Kbps[1]);
+    printf("    %.0f kbit/s standing still, %.0f moving\n", s_Kbps[0], s_Kbps[1]);
+}
+
+// An NPC stops, and the packet that says where is lost. It used to stand half a metre off until it moved again (or
+// the whole round every few seconds came by): now that packet's news go again at once.
+TEST(Link29_LostLastPlaceGoesAgain) {
+    double s_Longest = 0.0;
+
+    for (int s_Round = 0; s_Round < 12; ++s_Round) {
+        Duo d(2930 + s_Round);
+        d.net->config = { 0.03, 0.035 };
+        d.HostLoads(c_Miami, 6);
+        d.ClientLoads(c_Miami, 6, 0.f);
+        d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+        d.clientWorld.player.pos = FakeWorld::Center(0x1000) + Vec3 { 3.f, 0.f, 0.f };
+        d.Start();
+        REQUIRE(d.StepUntilSynced(3.0));
+        d.Step(3.0, false);
+        REQUIRE(d.clientWorld.puppets.count(0x1000));
+
+        // It walks for a second; everything the host sends in the tenth of a second it stops in is lost.
+        for (int i = 0; i < 60; ++i) {
+            d.hostWorld.npcs[0x1000].xf.pos.x += 0.025f;
+            d.net->config.loss = i >= 54 ? 1.0 : 0.0;
+            d.Step(d.dt, false);
+        }
+
+        d.net->config.loss = 0.0;
+        const double s_Stopped = d.t;
+
+        while (d.t < s_Stopped + 5.0 && Distance(d.clientWorld.npcs[0x1000].xf.pos, d.hostWorld.npcs[0x1000].xf.pos) > 0.03f)
+            d.Step(d.dt, false);
+
+        s_Longest = std::max(s_Longest, d.t - s_Stopped);
+    }
+
+    CHECK_MSG(s_Longest < 0.45, "in its place after %.2f s", s_Longest);
+    printf("    in its place within %.2f s\n", s_Longest);
+}
+
+// The partner's game stands still for 25 s without a word (a load nobody announced, 16 GB full): their PC still answers,
+// so nobody is thrown out. The PC gone too: out after the usual time.
+TEST(Link29_FrozenPartnerIsWaitedFor) {
+    for (int s_Case = 0; s_Case < 3; ++s_Case) {
+        Duo d(2940 + s_Case);
+        d.net->config = { 0.01, 0.015 };
+        double s_AnswersUntil = 1e9;
+        d.net->line = [&](const Endpoint&, LineState& p_Out) {
+            p_Out = { 25.0, 24.0, 1.0, 0.0, std::min(d.t, s_AnswersUntil), 0.0 };
+            return true;
+        };
+        d.HostLoads(c_Miami, 6);
+        d.ClientLoads(c_Miami, 6, 0.f);
+        d.Start();
+        REQUIRE(d.StepUntilSynced(3.0));
+        d.Step(2.0);
+        const double s_From = d.t;
+        // Case 0: frozen for 25 s. 1: its PC goes too. 2: frozen for good.
+        const double s_For = s_Case == 0 ? 25.0 : 120.0;
+
+        if (s_Case == 1)
+            s_AnswersUntil = d.t;
+
+        double s_LeftAt = -1.0;
+
+        for (; d.t < s_From + s_For;) {
+            d.t += d.dt;
+            d.net->SetTime(d.t);
+            d.hostWorld.StepNpcs(static_cast<float>(d.dt));
+            d.host.Tick(d.t, static_cast<float>(d.dt));
+
+            if (s_LeftAt < 0.0 && d.host.Status().state != SessionState::Connected)
+                s_LeftAt = d.t - s_From;
+        }
+
+        if (s_Case == 0) {
+            CHECK_MSG(s_LeftAt < 0.0, "given up after %.0f s", s_LeftAt);
+            d.Step(3.0);
+            CHECK(d.host.Synced() && d.client.Synced());
+        }
+        else if (s_Case == 1)
+            CHECK_MSG(s_LeftAt > 5.0 && s_LeftAt < 25.0, "given up after %.0f s", s_LeftAt);
+        else
+            CHECK_MSG(s_LeftAt > 60.0 && s_LeftAt < 95.0, "given up after %.0f s", s_LeftAt);
+    }
+}
+
+// "Automatic" on a line too thin for all of it: it goes down by itself, and what is shown isn't further behind for it.
+TEST(Link29_AutomaticFitsTheLine) {
+    double s_Behind[2];
+    int s_Level[2];
+
+    for (int s_Auto = 0; s_Auto < 2; ++s_Auto) {
+        SessionConfig c;
+        c.quality = s_Auto ? 4 : 3;
+        Duo d(2950, c, c);
+        d.net->config = { 0.02, 0.025 };
+        d.net->config.kbps = 900.0;
+        d.net->arrivals = true;
+        // (What their network threads would measure: the way, and what waits in front of it.)
+        d.net->line = [&](const Endpoint& p_At, LineState& p_Out) {
+            const Endpoint s_Other = p_At == c_HostEp ? c_ClientEp : c_HostEp;
+            p_Out = { 45.0 + (d.net->Queued(p_At) + d.net->Queued(s_Other)) * 1000.0, 45.0, 1.0, 0.0, d.t, 0.0 };
+            return true;
+        };
+        d.HostLoads(c_Miami, 60);
+        d.ClientLoads(c_Miami, 60, 0.f);
+
+        for (auto* w : { &d.hostWorld, &d.clientWorld })
+            for (auto& [s_Id, s_Npc] : w->npcs) {
+                s_Npc.xf.pos = s_Npc.xf.pos * 0.3f;
+                w->npcPoses[s_Id] = Swinging(0.0);
+            }
+
+        d.Start();
+        REQUIRE(d.StepUntilSynced(6.0));
+        d.onStep = [&](double t) {
+            d.hostWorld.pose = d.clientWorld.pose = Swinging(t);
+
+            for (auto& [s_Id, s_Pose] : d.hostWorld.npcPoses)
+                s_Pose = Swinging(t + static_cast<double>(s_Id % 13));
+        };
+        d.Step(40.0);
+        double s_Sum = 0.0;
+
+        for (int i = 0; i < 200; ++i) {
+            d.Step(0.1);
+            s_Sum += d.net->Queued(c_HostEp);
+        }
+
+        s_Behind[s_Auto] = s_Sum / 200.0;
+        s_Level[s_Auto] = d.host.Status().quality;
+        CHECK(d.host.Synced() && d.client.Synced());
+    }
+
+    CHECK_MSG(s_Level[0] == 3 && s_Level[1] < 3, "detail %d and %d", s_Level[0], s_Level[1]);
+    CHECK_MSG(s_Behind[1] < 0.03 && s_Behind[1] < s_Behind[0] * 0.5, "%.0f ms of packets waiting with all of it, %.0f with what fits", s_Behind[0] * 1000.0, s_Behind[1] * 1000.0);
+    printf("    900 kbit/s: %.0f ms of packets waiting in line with all the detail, %.0f automatic (level %d)\n", s_Behind[0] * 1000.0, s_Behind[1] * 1000.0, s_Level[1]);
+}
+
+// The line stops for a tenth of a second now and then: the partner runs on through it, and neither stands nor jumps.
+TEST(Link29_PartnerRunsThroughAShortBreak) {
+    Duo d(2970);
+    d.net->config = { 0.01, 0.012 };
+    d.net->arrivals = true;
+    d.HostLoads(c_Miami, 2);
+    d.ClientLoads(c_Miami, 2, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(4.0));
+    d.onStep = [&](double t) { d.hostWorld.player.pos = { static_cast<float>(4.0 * t), 0.f, 0.f }; };
+    d.Step(2.0, false);
+    float s_Was = d.clientWorld.remoteXf.pos.x, s_Least = 1e9f, s_Most = 0.f;
+
+    for (int i = 0; i < 900; ++i) {
+        // (The packets of that time are lost.)
+        d.net->config.loss = i % 180 < 6 ? 1.0 : 0.0;
+        d.Step(d.dt, false);
+        const float s_Moved = d.clientWorld.remoteXf.pos.x - s_Was;
+        s_Was = d.clientWorld.remoteXf.pos.x;
+        s_Least = std::min(s_Least, s_Moved);
+        s_Most = std::max(s_Most, s_Moved);
+    }
+
+    const float s_Usual = static_cast<float>(4.0 * d.dt);
+    CHECK_MSG(s_Least > s_Usual * 0.3f && s_Most < s_Usual * 2.f, "%.0f%% to %.0f%% of a run's step in a frame", s_Least / s_Usual * 100.f, s_Most / s_Usual * 100.f);
+    printf("    %.0f%% to %.0f%% of a run's step in a frame\n", s_Least / s_Usual * 100.f, s_Most / s_Usual * 100.f);
+}
+
+// One PC, both games at their own frame rates: how far behind the partner and the NPCs are shown.
+TEST(Link29_OnePcIsCloseBehind) {
+    SessionConfig c;
+    c.quality = 3;
+    Duo d(2960, c, c);
+    d.net->config = { 0.0001, 0.0003 };
+    d.net->arrivals = true;
+    d.net->line = [&](const Endpoint&, LineState& p_Out) {
+        p_Out = { 0.3, 0.2, 0.1, 0.0, d.t, 0.0 };
+        return true;
+    };
+    d.dt = 1.0 / 100.0;
+    const float s_Spacing = FakeWorld::spacing;
+    FakeWorld::spacing = 8.f; // (a crowd; far away ones come less often)
+    d.HostLoads(c_Miami, 30);
+    d.ClientLoads(c_Miami, 30, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(4.0));
+    d.onStep = [&](double t) {
+        d.hostWorld.player.pos = { static_cast<float>(4.0 * t), 0.f, 0.f };
+        d.hostWorld.pose = Swinging(t);
+    };
+    d.Step(6.0);
+    FakeWorld::spacing = s_Spacing;
+    const auto s = d.client.Status();
+    CHECK_MSG(s.playbackDelayMs < 35.0 && s.npcDelayMs < 70.0, "the partner %.0f ms behind, the people %.0f", s.playbackDelayMs, s.npcDelayMs);
+    printf("    the partner %.0f ms behind, the people %.0f\n", s.playbackDelayMs, s.npcDelayMs);
+    CHECK_MSG(std::fabs(d.clientWorld.remoteXf.pos.x - 4.0 * d.t) < 0.18, "%.2f m behind at a run", 4.0 * d.t - d.clientWorld.remoteXf.pos.x);
+}
+
+namespace {
+// The real thing: threads, real sockets on this PC, real time.
+double Real() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void Nap(int p_Ms) {
+    // (A plain wait: the socket's own waiting is what is being tested.)
+    for (const double s_Until = Real() + p_Ms / 1000.0; Real() < s_Until;)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+}
+
+TEST(Live29_ThreadTakesPacketsAsTheyCome) {
+    std::string s_Error;
+    auto s_UdpA = UdpSocket::Open(0, s_Error), s_UdpB = UdpSocket::Open(0, s_Error), s_Stranger = UdpSocket::Open(0, s_Error);
+    REQUIRE(s_UdpA && s_UdpB && s_Stranger);
+    const Endpoint A { 0x7F000001, s_UdpA->LocalPort() }, B { 0x7F000001, s_UdpB->LocalPort() };
+    const double s_Opened = Real();
+    auto a = LiveSocket::Over(std::move(s_UdpA), &Real), b = LiveSocket::Over(std::move(s_UdpB), &Real);
+    LineState s_Line;
+    CHECK(!a->Line(s_Line));
+    a->SetPeer(B);
+    b->SetPeer(A);
+
+    // A sends every 10 ms with the time in it; B's game reads once in 80 ms.
+    std::vector<double> s_Late;
+    double s_Worst = 0.0;
+    int s_Sent = 0;
+
+    for (int s_Frame = 0; s_Frame < 12; ++s_Frame) {
+        for (int i = 0; i < 8; ++i) {
+            ByteWriter w;
+            w.U32(++s_Sent);
+            const double s_Now = Real();
+            uint64_t s_Bits;
+            std::memcpy(&s_Bits, &s_Now, 8);
+            w.U64(s_Bits);
+            a->SendTo(B, w.Data().data(), w.Data().size());
+            Nap(10);
+        }
+
+        uint8_t s_Buffer[2048];
+        Endpoint s_From;
+
+        for (int s_Size; (s_Size = b->RecvFrom(s_From, s_Buffer, sizeof(s_Buffer))) >= 0;) {
+            CHECK(s_Size == 12 && s_From == A);
+            double s_At;
+            std::memcpy(&s_At, s_Buffer + 4, 8);
+            s_Late.push_back(b->LastArrival() - s_At);
+        }
+    }
+
+    CHECK_MSG(s_Late.size() >= static_cast<size_t>(s_Sent) - 1, "%zu of %d came", s_Late.size(), s_Sent);
+    std::sort(s_Late.begin(), s_Late.end());
+    REQUIRE(!s_Late.empty());
+    s_Worst = s_Late[s_Late.size() * 9 / 10];
+    CHECK_MSG(s_Late.front() >= -0.001 && s_Worst < 0.008, "nine in ten noted within %.1f ms of being sent", s_Worst * 1000.0);
+
+    // The line's own ping: not a game's frame in it.
+    REQUIRE(a->Line(s_Line));
+    CHECK_MSG(s_Line.rttMs < 8.0 && s_Line.heardAt > Real() - 1.0, "%.2f ms", s_Line.rttMs);
+    printf("    noted within %.2f ms (nine in ten), there and back %.2f ms (best %.2f), read by a game at 12 frames a second\n", s_Worst * 1000.0, s_Line.rttMs, s_Line.bestMs);
+
+    // A stranger's question gets no answer.
+    const auto s_Ask = Pulse { Pulse::Ask, 1, 1.0, 0.0 }.Write();
+    s_Stranger->SendTo(B, s_Ask.data(), s_Ask.size());
+    Nap(60);
+    uint8_t s_Buffer[2048];
+    Endpoint s_From;
+    CHECK(s_Stranger->RecvFrom(s_From, s_Buffer, sizeof(s_Buffer)) < 0);
+
+    // Closed at once, and its port is free again.
+    const double s_Closing = Real();
+    b.reset();
+    CHECK_MSG(Real() - s_Closing < 0.5, "%.2f s to close", Real() - s_Closing);
+    CHECK(UdpSocket::Open(B.port, s_Error) != nullptr);
+
+    // Nobody answers any more: seen within a few seconds (heardAt stays where it was).
+    Nap(300);
+    CHECK(a->Line(s_Line) && Real() - s_Line.heardAt > 0.25);
+    CHECK(Real() - s_Opened < 20.0);
+}
+
+TEST(Live29_TwoSessionsOverRealSockets) {
+    std::string s_Error;
+    auto s_UdpA = UdpSocket::Open(0, s_Error), s_UdpB = UdpSocket::Open(0, s_Error);
+    REQUIRE(s_UdpA && s_UdpB);
+    const Endpoint s_Host { 0x7F000001, s_UdpA->LocalPort() };
+    SessionConfig c;
+    c.quality = 3;
+    FakeWorld s_HostWorld("host"), s_ClientWorld("client");
+    Session s_HostSession(s_HostWorld, c), s_ClientSession(s_ClientWorld, c);
+    const float s_Spacing = FakeWorld::spacing;
+    FakeWorld::spacing = 8.f;
+    s_HostWorld.LoadScene(c_Miami, 20, 0.f);
+    s_ClientWorld.LoadScene(c_Miami, 20, 0.f);
+    s_HostSession.OnLocalSceneLoaded();
+    s_ClientSession.OnLocalSceneLoaded();
+    s_HostSession.Host(LiveSocket::Over(std::move(s_UdpA), &Real));
+    s_ClientSession.Join(LiveSocket::Over(std::move(s_UdpB), &Real), s_Host, Real());
+    const double s_From = Real();
+    double s_Was = s_From, s_ClientNext = 0.0, s_ClientWas = s_From;
+
+    // The host's game at 100 frames a second, the client's at 40, in the same second.
+    while (Real() - s_From < 4.0) {
+        const double t = Real();
+        s_HostWorld.player.pos = { static_cast<float>(3.0 * (t - s_From)), 0.f, 0.f };
+        s_HostWorld.pose = Swinging(t - s_From);
+        s_HostWorld.StepNpcs(static_cast<float>(t - s_Was));
+        s_HostSession.Tick(t, static_cast<float>(t - s_Was));
+        s_Was = t;
+
+        if (t >= s_ClientNext) {
+            s_ClientWorld.StepNpcs(static_cast<float>(t - s_ClientWas));
+            s_ClientSession.Tick(t, static_cast<float>(t - s_ClientWas));
+            s_ClientWas = t;
+            s_ClientNext = t + 0.025;
+        }
+
+        Nap(10);
+    }
+
+    FakeWorld::spacing = s_Spacing;
+    CHECK(s_HostSession.Synced() && s_ClientSession.Synced());
+    const auto s = s_ClientSession.Status();
+    CHECK_MSG(s.lineKnown && s.line.rttMs < 10.0, "%.1f ms", s.line.rttMs);
+    CHECK_MSG(s.playbackDelayMs < 50.0, "%.0f ms behind", s.playbackDelayMs);
+    printf("    the line %.2f ms there and back; the partner %.0f ms behind, the people %.0f\n", s.line.rttMs, s.playbackDelayMs, s.npcDelayMs);
 }

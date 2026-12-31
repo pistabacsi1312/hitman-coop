@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include "Protocol.h"
@@ -12,10 +13,12 @@
 namespace coop {
 
 // Packet layout (little endian):
-//   u16 magic, u16 seq, u16 ack, u32 ackBits, u8 messageCount,
+//   u16 magic, u16 seq, u16 ack, u64 ackBits, u8 messageCount,
 //   then per message: u8 type, u8 flags, [u16 reliableId if flags & 1], u16 length, payload.
 // Reliable messages are resent until a packet carrying them is acked, and delivered in order.
 // Unreliable messages are sent once and delivered only from packets newer than any seen before.
+// (64 ack bits since protocol 21: after a slow frame more than 33 packets are read at once, and those
+// beyond the bits were taken for lost and sent again.)
 constexpr uint16_t kPacketMagic = 0x4348;
 
 struct Message {
@@ -24,6 +27,12 @@ struct Message {
     // Unreliable, in a packet that came after a newer one (overtaken on the way). Streams with
     // their own timestamps (positions, poses) still use it; state that has none drops it.
     bool late = false;
+};
+
+// What a sender wants to know the fate of (see Connection::SendUnreliable).
+struct MsgTag {
+    uint8_t kind = 0; // 0: nothing
+    uint64_t value = 0;
 };
 
 struct ConnectionStats {
@@ -37,6 +46,8 @@ struct ConnectionStats {
     uint64_t packetsReceived = 0;
     uint64_t packetsMalformed = 0;
     uint64_t resends = 0;
+    uint64_t spares = 0;      // reliable messages sent a second time to be on the safe side (see SetLossy)
+    uint64_t packetsLost = 0; // of ours, by the partner's acks
     uint64_t bytesSent = 0;
     uint64_t bytesReceived = 0;
     uint64_t unreliableDropped = 0;
@@ -47,6 +58,7 @@ struct ConnectionStats {
     // round trip varies.
     double lossPercent = 0.0;
     double jitterMs = 0.0;
+    double outLossPercent = 0.0; // the same of ours, by the partner's acks
 };
 
 class Connection {
@@ -55,12 +67,23 @@ public:
     static constexpr size_t kMaxPendingReliable = 8192;
     static constexpr size_t kMaxPacketsPerFlush = 16;
     static constexpr double kUnreliableHold = 0.25;
+    // A packet of ours the partner hasn't got while it got this many sent after it: lost (sooner known than
+    // by waiting for it; networks swap neighbours now and then).
+    static constexpr uint16_t kLostAfter = 4;
 
     explicit Connection(Endpoint p_Remote, uint16_t p_InitialSeq = 0, uint16_t p_InitialReliableId = 0);
 
     // Returns false if the payload is too large to ever send.
     bool SendReliable(MsgType p_Type, std::vector<uint8_t> p_Payload);
-    bool SendUnreliable(MsgType p_Type, std::vector<uint8_t> p_Payload);
+    // p_Tag: told back once the packet it went in has come (TakeArrived) or was lost (TakeLost).
+    bool SendUnreliable(MsgType p_Type, std::vector<uint8_t> p_Payload, MsgTag p_Tag = {});
+    std::vector<MsgTag> TakeArrived() { return std::exchange(m_ArrivedTags, {}); }
+    std::vector<MsgTag> TakeLost() { return std::exchange(m_LostTags, {}); }
+
+    // On a line that loses packets a door or a kill waited for the loss to be noticed and the answer to come
+    // back: over a tenth of a second far away. There each reliable message goes a second time a moment later,
+    // unasked (they are small, and come once in a while).
+    void SetLossy(bool p_Lossy) { m_Lossy = p_Lossy; }
 
     // Builds the datagrams that should go out now.
     void Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out);
@@ -100,6 +123,8 @@ private:
         std::vector<uint8_t> payload;
         double lastSent = -1.0;
         uint8_t sends = 0; // each resend waits twice as long as the last (up to 1 s)
+        bool lost = false;   // the packet it went in was lost: again at once
+        bool spared = false; // its second copy has gone (see SetLossy)
         bool acked = false;
     };
 
@@ -107,8 +132,10 @@ private:
         uint16_t seq = 0;
         bool valid = false;
         bool acked = false;
+        bool lost = false;
         double sendTime = 0.0;
         std::vector<uint16_t> reliableIds;
+        std::vector<MsgTag> tags;
     };
 
     struct OutMessage {
@@ -116,9 +143,11 @@ private:
         bool reliable;
         uint16_t reliableId;
         const std::vector<uint8_t>* payload;
+        MsgTag tag {};
     };
 
-    void ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now);
+    void ProcessAcks(uint16_t p_Ack, uint64_t p_AckBits, double p_Now);
+    void OnPacketLost(SentPacket& p_Packet);
     void OnPacketAcked(SentPacket& p_Packet, double p_Now, bool p_Direct);
     void DeliverReliable(uint16_t p_Id, MsgType p_Type, std::vector<uint8_t> p_Payload);
     double ResendInterval() const;
@@ -132,7 +161,7 @@ private:
     bool m_HasRemoteSeq = false;
     bool m_RequireAnswer = false;
     uint16_t m_RemoteSeq = 0;
-    uint32_t m_RecvBits = 0;
+    uint64_t m_RecvBits = 0;
     bool m_AckDirty = false;
 
     uint16_t m_NextReliableId;
@@ -147,11 +176,18 @@ private:
     struct QueuedUnreliable {
         MsgType type;
         std::vector<uint8_t> payload;
+        MsgTag tag {};
         double queuedAt = -1.0;
         bool sent = false;
     };
     std::deque<QueuedUnreliable> m_UnreliableOut;
     std::deque<Message> m_Inbox;
+    std::vector<MsgTag> m_ArrivedTags, m_LostTags;
+    bool m_Lossy = false;
+    // Up to where our packets have been looked at for losses, and our own loss (smoothed, like the partner's).
+    uint16_t m_LostLooked = 0;
+    bool m_HaveLostLooked = false;
+    uint32_t m_OutSeen = 0, m_OutLost = 0;
 
     double m_LastSendTime = -1.0;
     double m_LastReceiveTime = 0.0;

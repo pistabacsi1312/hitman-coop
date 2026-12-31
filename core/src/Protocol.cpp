@@ -38,6 +38,7 @@ const char* MsgTypeName(MsgType p_Type) {
         case MsgType::NpcCheck: return "NpcCheck";
         case MsgType::NpcClaim: return "NpcClaim";
         case MsgType::Pose: return "Pose";
+        case MsgType::PoseDelta: return "PoseDelta";
         case MsgType::VictimPose: return "VictimPose";
         default: return "Unknown";
     }
@@ -271,8 +272,8 @@ void MsgNpcClaim::Write(ByteWriter& w) const {
     w.U64(id);
     w.U16(tenths);
 
-    if (bySight)
-        w.U8(1);
+    if (bySight || errand)
+        w.U8(!bySight ? 2 : sight <= 1 ? 1 : static_cast<uint8_t>(std::min<int>(sight, 3) + 1));
 }
 
 bool MsgNpcClaim::Read(ByteReader& r) {
@@ -281,10 +282,12 @@ bool MsgNpcClaim::Read(ByteReader& r) {
 
     uint8_t s_Sight = 0;
 
-    if (r.Remaining() && (!r.U8(s_Sight) || s_Sight != 1))
+    if (r.Remaining() && (!r.U8(s_Sight) || s_Sight < 1 || s_Sight > 4))
         return false;
 
-    bySight = s_Sight == 1;
+    errand = s_Sight == 2;
+    bySight = s_Sight != 0 && !errand;
+    sight = s_Sight > 2 ? static_cast<uint8_t>(s_Sight - 1) : 1;
     return true;
 }
 
@@ -311,12 +314,12 @@ bool MsgSceneReady::Read(ByteReader& r) {
 
 void MsgAvatarState::Write(ByteWriter& w) const {
     w.U32(epoch);
-    w.U32(timeMs);
+    w.U32(stamp);
     WriteTransform(w, xf);
 }
 
 bool MsgAvatarState::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U32(timeMs) && ReadTransform(r, xf);
+    return r.U32(epoch) && r.U32(stamp) && ReadTransform(r, xf);
 }
 
 void MsgVictimPose::Write(ByteWriter& w) const {
@@ -364,7 +367,7 @@ bool MsgNpcPose::ApplyTo(Pose& p_Base) const {
 
 void MsgNpcPose::Write(ByteWriter& w) const {
     w.U32(epoch);
-    w.U32(timeMs);
+    w.U32(stamp);
     w.U64(id);
 
     for (const Vec3* s_Pos : { &rootPos, &pelvisPos }) {
@@ -401,7 +404,7 @@ void MsgNpcPose::Write(ByteWriter& w) const {
 }
 
 bool MsgNpcPose::Read(ByteReader& r) {
-    if (!r.U32(epoch) || !r.U32(timeMs) || !r.U64(id))
+    if (!r.U32(epoch) || !r.U32(stamp) || !r.U64(id))
         return false;
 
     for (Vec3* s_Pos : { &rootPos, &pelvisPos }) {
@@ -462,7 +465,7 @@ bool MsgNpcPose::Read(ByteReader& r) {
 
 void MsgPose::Write(ByteWriter& w) const {
     w.U32(epoch);
-    w.U32(timeMs);
+    w.U32(stamp);
 
     for (const Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
         w.F32(s_Pos->x);
@@ -478,7 +481,7 @@ void MsgPose::Write(ByteWriter& w) const {
 }
 
 bool MsgPose::Read(ByteReader& r) {
-    if (!r.U32(epoch) || !r.U32(timeMs))
+    if (!r.U32(epoch) || !r.U32(stamp))
         return false;
 
     for (Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
@@ -513,6 +516,100 @@ bool MsgPose::Read(ByteReader& r) {
     return true;
 }
 
+namespace {
+// Half a millimetre a step, 16 m either way.
+void WriteOffset(ByteWriter& w, const Vec3& p_Pos) {
+    for (const float s_V : { p_Pos.x, p_Pos.y, p_Pos.z })
+        w.I16(static_cast<int16_t>(std::clamp(std::lround(s_V * 2000.f), -32000L, 32000L)));
+}
+
+bool ReadOffset(ByteReader& r, Vec3& p_Pos) {
+    for (float* s_V : { &p_Pos.x, &p_Pos.y, &p_Pos.z }) {
+        int16_t s_Step;
+
+        if (!r.I16(s_Step))
+            return false;
+
+        *s_V = s_Step / 2000.f;
+    }
+
+    return true;
+}
+}
+
+bool MsgPoseDelta::Lay(const Pose& p_Base) {
+    if (full)
+        return true;
+
+    if (p_Base.rotations.size() != pose.rotations.size())
+        return false;
+
+    for (size_t i = 0; i < pose.rotations.size(); ++i)
+        if (!(changed[i / 8] & (1u << (i % 8))))
+            pose.rotations[i] = p_Base.rotations[i];
+
+    return true;
+}
+
+void MsgPoseDelta::Write(ByteWriter& w) const {
+    w.U32(epoch);
+    w.U32(stamp);
+    w.U8(number);
+    w.U8(base);
+    WriteOffset(w, pose.rootPos);
+    WriteOffset(w, pose.pelvisPos);
+    const size_t s_Count = std::min<size_t>(pose.rotations.size(), kMaxPoseBones);
+    w.U16(static_cast<uint16_t>(s_Count));
+    w.U8(full ? 1 : 0);
+
+    if (!full)
+        for (size_t i = 0; i < (s_Count + 7) / 8; ++i)
+            w.U8(i < changed.size() ? changed[i] : 0);
+
+    for (size_t i = 0; i < s_Count; ++i)
+        if (full || (i / 8 < changed.size() && (changed[i / 8] & (1u << (i % 8)))))
+            w.U32(PackQuat(pose.rotations[i]));
+}
+
+bool MsgPoseDelta::Read(ByteReader& r) {
+    uint16_t s_Count = 0;
+    uint8_t s_Full = 0;
+
+    if (!r.U32(epoch) || !r.U32(stamp) || !r.U8(number) || !r.U8(base) || !ReadOffset(r, pose.rootPos) || !ReadOffset(r, pose.pelvisPos) ||
+        !r.U16(s_Count) || !r.U8(s_Full))
+        return false;
+
+    if (s_Count > kMaxPoseBones || s_Full > 1)
+        return r.Fail();
+
+    full = s_Full != 0;
+    changed.assign(full ? 0 : (s_Count + 7u) / 8u, 0);
+
+    for (auto& s_Byte : changed)
+        if (!r.U8(s_Byte))
+            return false;
+
+    // Bits past the last bone must be clear.
+    if (s_Count % 8 && !changed.empty() && (changed.back() >> (s_Count % 8)))
+        return r.Fail();
+
+    pose.rotations.assign(s_Count, {});
+
+    for (size_t i = 0; i < s_Count; ++i) {
+        if (!full && !(changed[i / 8] & (1u << (i % 8))))
+            continue;
+
+        uint32_t s_Packed = 0;
+
+        if (!r.U32(s_Packed))
+            return false;
+
+        pose.rotations[i] = UnpackQuat(s_Packed);
+    }
+
+    return true;
+}
+
 void MsgOutfit::Write(ByteWriter& w) const {
     w.Str(outfit.repositoryId);
     w.I32(outfit.charset);
@@ -532,7 +629,7 @@ bool MsgOutfit::Read(ByteReader& r) {
 void MsgNpcSnapshot::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U32(tick);
-    w.U32(timeMs);
+    w.U32(stamp);
     w.U8(static_cast<uint8_t>(npcs.size()));
 
     // Rotations packed into 32 bits (as bones are): 16 bytes a transform instead of 20.
@@ -549,7 +646,7 @@ void MsgNpcSnapshot::Write(ByteWriter& w) const {
 bool MsgNpcSnapshot::Read(ByteReader& r) {
     uint8_t s_Count;
 
-    if (!r.U32(epoch) || !r.U32(tick) || !r.U32(timeMs) || !r.U8(s_Count))
+    if (!r.U32(epoch) || !r.U32(tick) || !r.U32(stamp) || !r.U8(s_Count))
         return false;
 
     if (s_Count > kMaxNpcsPerSnapshot)

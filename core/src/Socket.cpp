@@ -34,6 +34,43 @@ static bool EnsureWinsock() {
     return s_Ok;
 }
 
+namespace {
+DWORD WINAPI RunWorker(void* p_Run) {
+    const std::unique_ptr<std::function<void()>> s_Run(static_cast<std::function<void()>*>(p_Run));
+
+    try {
+        (*s_Run)();
+    }
+    catch (...) { // (out of memory: this thread ends, the game doesn't)
+    }
+
+    return 0;
+}
+}
+
+std::unique_ptr<Worker> Worker::Start(std::function<void()> p_Run, bool p_Urgent) {
+    auto s_Run = std::make_unique<std::function<void()>>(std::move(p_Run));
+    const HANDLE s_Thread = CreateThread(nullptr, 0, &RunWorker, s_Run.get(), CREATE_SUSPENDED, nullptr);
+
+    if (!s_Thread)
+        return nullptr;
+
+    s_Run.release(); // the thread's now
+    SetThreadPriority(s_Thread, p_Urgent ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_NORMAL);
+    ResumeThread(s_Thread);
+    std::unique_ptr<Worker> s_Worker(new Worker());
+    s_Worker->m_Thread = s_Thread;
+    return s_Worker;
+}
+
+Worker::~Worker() {
+    if (!m_Thread)
+        return;
+
+    WaitForSingleObject(m_Thread, 2000);
+    CloseHandle(m_Thread);
+}
+
 UdpSocket::~UdpSocket() {
     if (m_Socket != static_cast<uintptr_t>(INVALID_SOCKET))
         closesocket(static_cast<SOCKET>(m_Socket));
@@ -98,6 +135,20 @@ bool UdpSocket::SendTo(const Endpoint& p_To, const uint8_t* p_Data, size_t p_Siz
         static_cast<int>(p_Size), 0, reinterpret_cast<sockaddr*>(&s_Addr), sizeof(s_Addr));
 
     return s_Sent == static_cast<int>(p_Size);
+}
+
+bool UdpSocket::Wait(int p_Ms) const {
+    fd_set s_Read;
+    FD_ZERO(&s_Read);
+    FD_SET(static_cast<SOCKET>(m_Socket), &s_Read);
+    timeval s_Time { p_Ms / 1000, (p_Ms % 1000) * 1000 };
+    const int s_Ready = select(0, &s_Read, nullptr, nullptr, &s_Time);
+
+    // (A socket Windows took away, the network adapter gone: not asked a million times a second.)
+    if (s_Ready < 0)
+        Sleep(static_cast<DWORD>(p_Ms < 20 ? 20 : p_Ms));
+
+    return s_Ready > 0;
 }
 
 int UdpSocket::RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) {

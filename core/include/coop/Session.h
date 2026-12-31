@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -10,6 +12,7 @@
 
 #include "Connection.h"
 #include "Interpolation.h"
+#include "LinkGrade.h"
 #include "Log.h"
 #include "Protocol.h"
 #include "Socket.h"
@@ -68,6 +71,9 @@ public:
     // The game itself said the NPC was killed here, a moment ago (its Kill event). A world that
     // can't tell says yes.
     virtual bool KilledHere(uint64_t p_Id) const { (void)p_Id; return true; }
+    // The same, and there is no doubt which NPC it was: told at once, without deathConfirm (sync fix 23: a
+    // thrown knife's victim stood for another quarter of a second in the partner's game).
+    virtual bool KillProven(uint64_t p_Id) const { (void)p_Id; return false; }
 
     // Shared NPCs. A puppet is an NPC the partner's game runs: its AI is off here and it is
     // placed and posed from their stream; released, its AI runs here again (we own it now).
@@ -195,6 +201,31 @@ struct SessionConfig {
     double sightHold = 10.0;
     float sightSwitchMargin = 4.f;
     size_t sightRaysPerCheck = 8;
+    // The game's own eyes (sync fix 27, NpcState::noticed): the game works out for every NPC, a puppet too, whether
+    // it has this game's 47 in sight and how far it has noticed them (trespassing: 0.2 s at 5 m, 1 s at 10, 5 s at
+    // 25; an enforcer of 47's disguise 0.5 s at 5 m, 8 s at 12; hunted: up to 50 m), by its own rules. What a
+    // puppet can't do is act on it. So where a world can tell (sightNative), nothing is guessed:
+    //  - one that starts to notice our 47 is ours to run at once, at any distance (Sight_Notices), checked every
+    //    sightIntervalNative; noticed all the way (Sight_Full) beats one the other game's is only starting on;
+    //  - one that sees our 47 and doesn't mind them only within sightCalmNative, so it can greet, warn or frisk them;
+    //  - one that doesn't see them stays where it is, whatever the distances and angles would say.
+    // The guesses above (sightRange, sightCone, sightRangeCalm) go on until the game's eyes have been seen to
+    // work (the log says so if they saw nothing in sightNativeTrial checks in which the guesses did).
+    bool sightNative = true;
+    double sightIntervalNative = 0.05;
+    float sightCalmNative = 8.f;
+    int sightNativeTrial = 60;
+    // One that has stopped noticing us counts as only seeing us after this long (a glance away isn't the end of it).
+    double sightLevelDrop = 1.5;
+    // Host: one the client's game claimed, that has noticed our 47 all the way and no longer sees theirs, is let go
+    // of once they have said nothing of it this long (hits and grips are told again and again while they last).
+    double claimQuiet = 4.0;
+    // Whoever is in a fight's reach goes to the game the fight is in: a guard fighting or arresting one player calls
+    // the others round him, and frightens everyone else, only in the game that runs them; run by the other game they
+    // stood by, calm (sync fix 27). Not one the other player's 47 is noticed by, hit, or that is busy there itself.
+    float fightJoinRange = 20.f;
+    double fightJoinHold = 2.0;  // changed hands this lately: not yet
+    double fightStay = 10.0;     // stays this long after
     // A puppet this far from where it was put, three checks running, runs its own AI for
     // unfollowTime, doubling each time it happens again up to unfollowTimeMax. 3 m let go 41 of a
     // session's 64 puppets for being 4 to 5 m off, though the pose pins draw a puppet where the
@@ -213,6 +244,15 @@ struct SessionConfig {
     double unfollowGrace = 2.5;
     // Client: a calm claim (sick, curious) the host doesn't take up holds the NPC here this long.
     double calmClaimGrace = 2.0;
+    // An NPC on an errand (sick, on its way to a toilet or a bin; lured by a coin, a radio, someone's word) is
+    // run by the game it is on it in until it is over: each look at it claims it this long...
+    double errandHold = 5.0;
+    // ...up to this long in one go (a state that never ends)...
+    double errandMax = 120.0;
+    // ...unless the other player's 47 is after it or it after them, or a lured one could notice that 47 (gun
+    // out, trespassing) this near. (Berlin, 29 December: a guard on his way to a noise in the host's game was
+    // handed over halfway for seeing the client from afar, and went back to his post in the client's.)
+    float errandNotice = 8.f;
     // ... and any other claim (it spotted our 47, a fight) this long, then only while the NPC is
     // still alert here: kept for the claim's whole 40 s, both games ran one that had calmed down
     // or that the host's 47 had drawn off (found by the map simulation, 0.15.0 sync fix 14).
@@ -284,12 +324,21 @@ struct SessionConfig {
     float handOverBlendMax = 4.f;
     // Waiting this long, at most, for a partner whose game said it is loading.
     double busyGraceMax = 180.0;
+    // ... and for one whose game says nothing while their PC still answers (its network thread does, LiveSocket):
+    // a load or a freeze nobody announced. Their game gone, nothing answers, and it is the timeout above.
+    double frozenGraceMax = 90.0;
+    // How much detail goes to the partner: 0 to 3 (see ApplyLinkQuality), 4: found out by the line itself
+    // (LinkGrade.h), below 0: the intervals and ranges here as they were set.
+    int quality = -1;
 
     // Different game builds can still play together; NPCs whose ids differ simply don't sync.
     bool allowGameVersionMismatch = true;
 
     NpcCorrectionPolicy npcPolicy;
 };
+
+// The intervals and ranges of a level of detail: 0 low, 1 normal, 2 high, 3 all of it (one PC, one home).
+void ApplyLinkQuality(SessionConfig& p_Config, int p_Level);
 
 enum class SessionRole { None, Host, Client };
 enum class SessionState { Idle, Listening, Connecting, Connected, Failed };
@@ -338,6 +387,11 @@ struct SessionStatus {
     bool lostConnection = false; // failed by a timeout or overload (worth reconnecting), not refused or ended
     double playbackDelayMs = 0.0;
     double sendKbps = 0.0;
+    // The line itself, where it can be measured (LiveSocket), and the level of detail in use.
+    bool lineKnown = false;
+    LineState line;
+    int quality = 1;
+    double npcDelayMs = 0.0;     // how far behind the partner's NPCs are shown, on average
     // What the partner's loading is at (LoadStage_*), and the scene, while peerBusy.
     uint8_t peerBusyStage = LoadStage_None;
     std::string peerBusyScene;
@@ -388,6 +442,9 @@ public:
     // from now on for p_Seconds, and the host is told (a client's claim). One we run already stays
     // ours that long too, however the players stand. Called again, it keeps the claim.
     void ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds = 3.0, const char* p_Why = "hit by our 47");
+    // An NPC our game runs is sick, or was lured somewhere: called every half second or so while it is
+    // (0.15.0 sync fix 26, see SessionConfig::errandHold).
+    void NpcErrand(uint64_t p_Id, bool p_Sick, double p_Now);
 
     // Client only: the mission the host is in.
     bool GetHostScene(SceneDesc& p_Out) const;
@@ -409,7 +466,17 @@ public:
 
 private:
     void ReceivePackets(double p_Now);
-    void HandleMessage(const Message& p_Msg, double p_Now);
+    // p_At: when it came off the line (its packet's arrival).
+    void HandleMessage(const Message& p_Msg, double p_Now, double p_At);
+    // Host: a connection with a newcomer.
+    void StartConnection(const Endpoint& p_With, double p_Now);
+    // What our packets' fate says: poses the partner has, and what must go again.
+    void TakeFates();
+    void SendOwnPose(double p_Now, uint32_t p_Stamp);
+    void SendNpcPoses(double p_Now);
+    void SendNpcSnapshot(double p_Now);
+    void ForgetPoses();
+    bool PeerPcAnswers(double p_Now) const;
     void HandleHello(const MsgHello& p_Hello, double p_Now);
     void RejectStranger(const Endpoint& p_From, const std::string& p_Reason);
 
@@ -494,11 +561,14 @@ private:
         uint32_t snapshotsOut = 0, npcsOut = 0, snapshotsIn = 0, npcsIn = 0;
         uint32_t posesOut = 0, posesIn = 0;
         uint32_t posesFullOut = 0, poseBonesOut = 0, posesWaiting = 0; // waiting: changes for a pose we hadn't got
+        uint32_t posesLost = 0; // on the way to the partner: sent again
         uint32_t unfollowing = 0; // puppets that didn't stay where they were put, given their AI back
         uint32_t bodiesAway = 0;  // ... or kept puppets, drawn in place while their bodies walk out old orders
         uint32_t claims = 0;      // NPCs our 47 hit, taken over from the partner's game
         uint32_t sharedClaims = 0; // busy in both games: given to the one it faces (see the owner check)
         uint32_t sightClaims = 0; // NPCs that could see our 47, taken over from the partner's game
+        uint32_t noticeClaims = 0; // of those, by the game's own eyes: noticing our 47 (see sightNative)
+        uint32_t fightJoins = 0;  // drawn into a fight in the other game (see fightJoinRange)
         uint32_t ownerChanges = 0, puppetsOn = 0, puppetsOff = 0, staleReleased = 0;
         // How far puppets had got from where we last put them (their legs keep walking).
         double driftSum = 0.0;
@@ -518,6 +588,7 @@ private:
     void OnNpcCheck(const MsgNpcCheck& p_Msg, double p_Now);
     void FinishNpcCheck(double p_Now);
     double m_NextNpcCheck = 0.0;
+    std::deque<std::vector<uint8_t>> m_CheckOut; // its parts, one a frame
     uint16_t m_NpcCheckRound = 0;
     struct CheckIn {
         uint16_t round = 0;
@@ -538,6 +609,8 @@ private:
     bool m_Congested = false;
     int m_StruggleChecks = 0;
     double m_CongestedSeen = -100.0;
+    LinkGrade m_Grade;
+    int m_Quality = 1;
     double m_NextLinkCheck = 0.0;
     double m_MinRtt = 1e9;
     uint64_t m_LinkBytes = 0;
@@ -594,7 +667,42 @@ private:
         double fullAt = -100.0;
     };
     std::unordered_map<uint64_t, SentPose> m_PoseSent; // the last pose sent of each NPC we run
-    uint32_t m_PoseRound = 0;
+    uint64_t m_PoseCount = 0;
+    // The NPCs near the partner and how often each one's pose goes. They take turns, each at its own moment: all at
+    // once they made every tenth frame of the game that runs them a slow one.
+    struct PoseTurn {
+        uint64_t id = 0;
+        double every = 0.0;
+        double nextAt = 0.0;
+    };
+    std::vector<PoseTurn> m_PoseTurns;
+    double m_FullPoses = 0.0; // whole ones that may go now
+    double m_FullPosesAt = 0.0;
+    // What each message of a while back carried, for when it is lost.
+    enum TagKind : uint8_t { Tag_OwnPose = 1, Tag_NpcPose, Tag_Snapshot };
+    struct PoseNote {
+        uint64_t count = 0, id = 0;
+        bool full = false;
+        std::array<uint8_t, (kMaxPoseBones + 7) / 8> changed {};
+    };
+    std::vector<PoseNote> m_PoseNotes;
+    struct SnapshotNote {
+        uint64_t count = 0;
+        std::vector<uint64_t> ids;
+    };
+    std::vector<SnapshotNote> m_SnapshotNotes;
+    uint64_t m_SnapshotCount = 0;
+    // Our own skeleton's last poses as the partner got them, and theirs as we did (see MsgPoseDelta).
+    struct KnownPose {
+        uint64_t count = 0; // 0: none
+        Pose pose;
+    };
+    static constexpr size_t c_KnownPoses = 64;
+    std::array<KnownPose, c_KnownPoses> m_OwnPoses, m_TheirPoses;
+    uint64_t m_OwnPoseCount = 0, m_OwnPoseArrived = 0;
+    double m_OwnPoseFullAt = -100.0;
+    Pose m_OwnPoseRead;
+    MsgPoseDelta m_OwnPoseSend;
     // A transform stream and its pose stream played back on one delay, the one the worse needs.
     void PlayPair(SnapshotBuffer& p_Xf, PoseBuffer& p_Pose);
 
@@ -729,6 +837,7 @@ private:
     struct SentNpc {
         Transform xf;
         double time;
+        uint64_t in = 0; // the snapshot it went in
     };
 
     std::unordered_map<uint64_t, SentNpc> m_NpcSent;        // what the partner last got of the NPCs we run
@@ -743,13 +852,17 @@ private:
         // that whole wait (it began to turn before it did in the other game).
         Puppet() {
             xf.SetHoldGap(0.6);
-            pose.SetHoldGap(0.4);
+            pose.SetHoldGap(0.4, 2.5);
+            xf.SetStamps(kStampsPerSecond);
+            pose.SetStamps(kStampsPerSecond);
+            xf.SetMargin(0.01);
+            pose.SetMargin(0.01);
         }
         SnapshotBuffer xf { 0.2 };
         PoseBuffer pose { 0.2 };
         Pose poseNow;               // the stream's latest whole pose (changes laid over the last full one)
-        uint32_t poseTimeMs = 0;
-        bool hasPoseTime = false;
+        uint32_t poseStamp = 0;
+        bool hasPoseStamp = false;
         double lastPose = -100.0;
         double lastData = -100.0; // when its last position arrived
         Transform placed;         // where we last put it (for the log's drift figure)
@@ -774,6 +887,7 @@ private:
         int backChecks = 0;
     };
     std::unordered_map<uint64_t, BodyAway> m_BodyAway;
+    Puppet& PuppetOf(uint64_t p_Id); // the one there is, or a new one that knows the line already
     Vec3 DrawnAt(const NpcState& p_Npc) const; // where it is drawn: its body, or a puppet's placing while its body is away
     // Host: until when an NPC the client saw stays the client's (see sightStick).
     std::unordered_map<uint64_t, double> m_ClientSightKeep;
@@ -786,6 +900,7 @@ private:
     // Host: NPCs the client's game says are after the client's 47 (hunting, arresting, fighting),
     // and until when (the client sends its alerts a few times a second).
     std::unordered_map<uint64_t, double> m_ClientChasedUntil;
+    std::unordered_map<uint64_t, double> m_ClientClaimAt; // when it last claimed each (not by sight)
     // Sight (see sightRange): when the next check is, the NPCs that saw our 47 at the last one,
     // until when each sees it (host: our 47, kept apart from claims, which win over the client's;
     // client: a claim the host hears of as usual), and which of the client's claims are by sight
@@ -793,6 +908,21 @@ private:
     // The epoch we were last together in (back in it after a hitch: the partner is asked to tell
     // everything again, see MsgSceneReady::again).
     uint32_t m_SyncedInEpoch = 0;
+    enum Sight : uint8_t { Sight_None, Sight_Sees, Sight_Notices, Sight_Full };
+    struct Seen {
+        uint8_t level = Sight_None;
+        double at = -1e9; // when it was last this much
+    };
+    std::unordered_map<uint64_t, Seen> m_SeesUsHow;     // for m_SeesUsUntil
+    std::unordered_map<uint64_t, uint8_t> m_ClientSeenHow; // for m_ClientSeenUntil
+    uint8_t SeesOurs(uint64_t p_Id, double p_Now) const;   // Sight_* (our own 47)
+    uint8_t SeesClients(uint64_t p_Id, double p_Now) const; // host: the client's
+    void SawUs(const NpcState& p_Npc, float p_Dist, uint8_t p_Level, double p_Now, bool p_ByGame);
+    // The game's own eyes: seen to work; saw nothing so far though they should have (see sightNative).
+    bool m_EyesWork = false, m_EyesOff = false;
+    int m_EyesMissed = 0;
+    // Host: until when one that was drawn into a fight stays with the game the fight is in (see fightJoinRange).
+    std::unordered_map<uint64_t, double> m_FightKeep;
     double m_NextSightCheck = 0.0;
     std::unordered_set<uint64_t> m_SawUsLast;
     std::unordered_map<uint64_t, double> m_SeesUsUntil;
@@ -817,6 +947,17 @@ private:
     }
     bool InContact(uint64_t p_Id) const { return p_Id != 0 && ((p_Id == m_ContactId && m_LastTick < m_ContactUntil) || Claimed(p_Id)); }
     bool HoldsHere(uint64_t p_Id);
+    struct Errand {
+        double since = -100.0, seenAt = -100.0;
+        bool sick = false;
+    };
+    std::unordered_map<uint64_t, Errand> m_Errands;              // of NPCs we run
+    std::unordered_map<uint64_t, double> m_ClientErrandUntil;    // host: of those the client runs
+    std::unordered_map<uint64_t, double> m_HitUntil;             // our 47 hit it: before any errand
+    bool OnErrand(uint64_t p_Id, double p_Now) const {
+        const auto s_It = m_Errands.find(p_Id);
+        return s_It != m_Errands.end() && p_Now - s_It->second.seenAt < 1.5 && p_Now - s_It->second.since < m_Config.errandMax;
+    }
     std::string Who(uint64_t p_Id) const; // "0123456789abcdef (Tamara Vidal)": its id and, if known, its name
     std::unordered_map<uint64_t, int> m_TargetDiffers;     // the partner's targets that aren't ours: checks running
     std::unordered_map<uint64_t, double> m_HotClaimSince;  // client: the other claims, since when

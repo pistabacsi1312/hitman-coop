@@ -49,6 +49,13 @@ void HeldAsked(HeldSlot& p_Slot, const std::string& p_Want, const std::string& p
     p_Slot.hidden = false;
 }
 
+bool GoesWhenPutDown(const std::string& p_Held) {
+    std::string s_Repo;
+    int s_Kind = 0;
+    SplitHeld(p_Held, s_Repo, s_Kind);
+    return s_Kind == 17;
+}
+
 HeldPlan PlanHeldSlot(HeldSlot& p_Slot, const std::string& p_Want, bool p_HasItem, bool p_Pending, double p_Now, bool p_ItemsOff,
     const std::function<std::string(int, const std::string&)>& p_OfKind) {
     using namespace HeldTuning;

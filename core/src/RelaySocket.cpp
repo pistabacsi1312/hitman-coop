@@ -1,4 +1,5 @@
 #include "coop/RelaySocket.h"
+#include "coop/LiveSocket.h"
 
 #include <algorithm>
 #include <cctype>
@@ -71,14 +72,18 @@ bool RelaySocket::NormalizeCode(const std::string& p_Input, std::string& p_Code)
     return p_Code.size() == c_CodeLength;
 }
 
-std::unique_ptr<RelaySocket> RelaySocket::Host(const Endpoint& p_Server, std::string& p_Error) {
+std::unique_ptr<RelaySocket> RelaySocket::Host(const Endpoint& p_Server, std::string& p_Error, std::function<double()> p_Clock) {
     auto s_Udp = UdpSocket::Open(0, p_Error);
 
     if (!s_Udp)
         return nullptr;
 
     std::unique_ptr<RelaySocket> s_Relay(new RelaySocket());
-    s_Relay->m_Socket = std::move(s_Udp);
+    if (p_Clock)
+        s_Relay->m_Socket = LiveSocket::Over(std::move(s_Udp), std::move(p_Clock));
+    else
+        s_Relay->m_Socket = std::move(s_Udp);
+
     s_Relay->m_Server = p_Server;
     s_Relay->m_IsHost = true;
     s_Relay->m_Nonce = std::random_device {}();
@@ -87,7 +92,7 @@ std::unique_ptr<RelaySocket> RelaySocket::Host(const Endpoint& p_Server, std::st
     return s_Relay;
 }
 
-std::unique_ptr<RelaySocket> RelaySocket::Join(const Endpoint& p_Server, const std::string& p_Code, std::string& p_Error) {
+std::unique_ptr<RelaySocket> RelaySocket::Join(const Endpoint& p_Server, const std::string& p_Code, std::string& p_Error, std::function<double()> p_Clock) {
     std::string s_Code;
 
     if (!NormalizeCode(p_Code, s_Code)) {
@@ -101,7 +106,11 @@ std::unique_ptr<RelaySocket> RelaySocket::Join(const Endpoint& p_Server, const s
         return nullptr;
 
     std::unique_ptr<RelaySocket> s_Relay(new RelaySocket());
-    s_Relay->m_Socket = std::move(s_Udp);
+    if (p_Clock)
+        s_Relay->m_Socket = LiveSocket::Over(std::move(s_Udp), std::move(p_Clock));
+    else
+        s_Relay->m_Socket = std::move(s_Udp);
+
     s_Relay->m_Server = p_Server;
     s_Relay->m_JoinCode = s_Code;
     s_Relay->m_Started = s_Relay->m_LastHeard = Clock();
@@ -247,6 +256,7 @@ int RelaySocket::RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity
             continue;
 
         m_LastHeard = Clock();
+        m_Arrival = m_Socket->LastArrival();
         const uint8_t s_Type = m_Packet[4];
 
         if (s_Type != MsgData) {
