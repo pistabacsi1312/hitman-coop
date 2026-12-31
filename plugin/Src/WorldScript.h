@@ -35,6 +35,9 @@ struct Watched {
 // The level's interactions, set when a mission is ready (replaces the last list).
 void SetWatched(std::vector<Watched> p_List);
 void Clear();
+// Ones that came into the level later (sync fix 25), and those of them that left it.
+void AddWatched(const std::vector<Watched>& p_List);
+void DropWatched(const std::vector<void*>& p_Objects);
 // Where our 47 stands (each frame).
 void SetHero(float p_X, float p_Y, float p_Z, bool p_Valid);
 // [sync] scripted_actions: told and applied, or only watched (the flight recorder still gets them).

@@ -1,5 +1,6 @@
 #include "CrashTrace.h"
 #include "BlackBox.h"
+#include "Log.h"
 
 #include <Windows.h>
 #include <DbgHelp.h>
@@ -293,6 +294,7 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* p_Info) {
 
 // Anything nobody handled, C++ exceptions included (a player's game went down with no report).
 LONG WINAPI OnUnhandled(EXCEPTION_POINTERS* p_Info) {
+    CoopLog::Rescue();
     if (!Name(p_Info->ExceptionRecord->ExceptionCode) || p_Info->ExceptionRecord->ExceptionCode == 0xE06D7363)
         Write(p_Info, " (unhandled)");
 

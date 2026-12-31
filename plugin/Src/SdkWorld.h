@@ -4,6 +4,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <atomic>
 #include <unordered_map>
 #include <unordered_set>
@@ -12,10 +13,16 @@
 #include "coop/DoorTracker.h"
 #include "coop/PinFilter.h"
 #include "coop/HeldItems.h"
+#include "coop/Flights.h"
 #include "coop/HandProps.h"
+#include "coop/ItemPins.h"
+#include "coop/LevelNews.h"
+#include "coop/LevelStates.h"
 #include "coop/SharedFinds.h"
+#include "coop/Shots.h"
 #include "coop/Session.h"
 
+#include "ItemWatch.h"
 #include "Log.h"
 #include "PartnerPuppet.h"
 #include "PoseHook.h"
@@ -28,6 +35,7 @@
 #include "Glacier/ZResource.h"
 
 class ZActor;
+class ZHM5ItemWeapon;
 class ZGlobalOutfitKit;
 class ZTemplateEntityFactory;
 class IItem;
@@ -295,6 +303,18 @@ public:
     // Test: the stand-in wears 47's own suit when the partner does (crashed before the AI guards).
     void SetHeroSuitStandIn(bool p_On) { m_HeroSuitStandIn = p_On; }
     bool m_HeroSuitStandIn = false;
+    // TEST VERSION: 47's real suits on the stand-in. The game crashed with an NPC in one of 47's suits, as it
+    // reads things of a suit that only NPC outfits have (what he says, what he is). So the stand-in stays an NPC
+    // in an NPC's outfit as far as the game is concerned, and only its looks are the suit's: see ApplyPartnerOutfit.
+    bool m_SuitLook = true;             // [partner] suit_look
+    std::unordered_set<std::string> m_SuitRefused; // its body never came (15 s): the local outfit instead
+    std::string m_SuitWorn;             // the suit the stand-in looks like now, "" for none
+    const void* m_SuitBodyWas = nullptr; // its body before...
+    double m_SuitAskedAt = -1.0;        // ...and since when the new one is waited for
+    ZRuntimeResourceID m_SuitLookId;
+    static bool SuitLook(const coop::OutfitDesc& p_Wanted, ZRuntimeResourceID& p_Look);
+    static int SuitStatus(const ZRuntimeResourceID& p_Look); // EResourceStatus; -1: not among the files this mission has
+    void WatchSuit();
     // Test: the nearest item as if the partner took it (true), or put it back (false).
     std::string ItemTest(bool p_Take);
     std::string DoorTest();
@@ -328,8 +348,50 @@ public:
         ZEntityBlueprintFactoryBase* blueprint = nullptr;
         uint64_t key = 0;
     };
-    mutable std::vector<WalkStep> m_WalkPath;
-    void GatherSpotProps(const std::vector<WalkStep>& p_Roots);
+    // A walk through every entity of the level (2 million in Paris), a few milliseconds of it a frame. All at once
+    // both games stood still for it: a quarter of a second as each mission began and whenever a part of the level
+    // streamed in, over a second with the PC short of memory (Whittleton Creek, 29 December; sync fix 29).
+    struct SceneWalk {
+        struct At {
+            WalkStep step;
+            int next = 0;
+            int64_t count = 0;
+        };
+        std::vector<ZRuntimeResourceID> bricks; // the level's parts still to go through
+        size_t brick = 0;
+        std::vector<At> stack;  // from the part's own root down to the thing whose parts we are at
+        uint64_t id = 0;        // the id of the entity we are at
+        size_t seen = 0;        // for the log
+        int slices = 0;
+        double took = 0.0, longest = 0.0; // ms
+    };
+    void BeginWalk(SceneWalk& p_Walk, const std::unordered_set<uint64_t>& p_Without) const;
+    // On with it for about p_Ms. True: all of it is done.
+    template <class F>
+    bool Walk(SceneWalk& p_Walk, double p_Ms, F&& p_Do) const;
+
+    // The look through the level a few seconds into a mission, and all it finds on the way (see FindDoors).
+    struct LevelWalk;
+    std::shared_ptr<LevelWalk> m_LevelWalk;
+    double m_LevelRan = 0.0; // s the mission has run
+    void BeginLevelWalk();
+    void VisitLevel(uint64_t p_Key, const ZEntityRef& p_Ref);
+    bool SettleLevel(double p_Until); // what the walk found made of; false: not all of it yet
+    void EndLevelWalk();
+    bool StepLevelWalk(double p_Ms);
+    // What the partner's game told that needs the level known: done once it is.
+    std::vector<std::function<void()>> m_AfterWalk;
+    bool WhenLevelKnown(std::function<void()> p_Do);
+    // The render settings with the glow colours, and which parts of the level have been looked through for them.
+    std::vector<std::pair<uint64_t, ZEntityRef>> m_GlowRefs; // with the part of the level each is in
+    std::unordered_set<uint64_t> m_GlowLooked;
+    std::unique_ptr<SceneWalk> m_GlowWalk;
+    void StepGlowWalk(double p_Ms);
+    bool BrickLoaded(uint64_t p_Id) const;
+    bool HasGlowSettings(const ZEntityRef& p_Ref) const;
+    mutable std::unordered_map<const void*, bool> m_GlowClasses;
+
+    bool GatherSpotProps(LevelWalk& p_Walk, double p_Until);
     // Finds, cameras and kills for both (coop/SharedFinds.h, 0.15.0 sync fix 22).
     void NoteMissionEvent(const std::string& p_Name, const std::string& p_Json);
     struct JustTaken {
@@ -337,6 +399,7 @@ public:
         std::string repo;
         double at = 0.0;
         bool forEach = false; // told whatever the level says (a key, a document)
+        bool placed = true;   // in the level from the start; else the game itself has to say it was picked up
     };
     struct GivenFind {
         std::string repo;
@@ -362,6 +425,35 @@ public:
     void TellFinds();
     void ApplyPeerFind(const std::string& p_Text);
     void CheckGivenFinds();
+    // What the level itself announces (coop/LevelNews.h, 0.15.0 sync fix 23).
+    struct NewsSender {
+        std::vector<std::pair<ZEntityRef, const char*>> refs; // and the pin that sets each off
+        size_t next = 0;
+    };
+    coop::LevelNews m_LevelNews;
+    std::unordered_map<std::string, NewsSender> m_NewsSenders;
+    void UpdateLevelNews();
+    coop::QuestPicks m_QuestPicks; // quest items on any map, by the game's own word (sync fix 25)
+    // Interactions that weren't found in the walk through the scene, or came into the level since.
+    void WatchLateActions();
+    void NoteQuestItems() const;
+    // What a code or a terminal changed (coop/LevelStates.h).
+    struct LevelState {
+        ZEntityRef ref;
+        const coop::LevelStateRow* row = nullptr;
+        uint64_t in = 0; // what it is a part of (its key): what is told is a part of the same, if it isn't the only one
+        coop::LevelStateSeen seen;
+    };
+    std::unordered_map<uint64_t, LevelState> m_LevelStates; // by their place in the scene
+    std::unordered_map<uint64_t, ZEntityRef> m_LevelStateActs; // by their id in the level files
+    std::unordered_map<uint64_t, ZEntityRef> m_LevelStateActsIn; // by their place in the scene (sync fix 26)
+    void WatchLevelStates();
+    void ApplyPeerLevelState(const std::string& p_Text);
+    std::unordered_set<const void*> m_KnownActions; // found in the scene
+    std::unordered_set<const void*> m_LateSeen;     // looked at since
+    std::unordered_map<uint64_t, void*> m_LateActions; // those of them that are shared, by their name
+    double m_NextActionLook = 0.0;
+    std::unordered_set<uint64_t> m_LetGo; // things our 47 had and let go of: picked up again, no find
     void WatchDevices();
     void ApplyPeerDevice(const std::string& p_Text);
     static bool ReadDevice(const Device& p_Device, bool& p_Destroyed, bool& p_Evidence);
@@ -399,8 +491,10 @@ public:
     uint64_t m_DoorRound = 0;
     std::unordered_map<uint64_t, Door> m_Doors;
     bool m_DoorsFound = false;
-    double m_DoorsSearchAt = 0.0;
-    void FindDoors();
+    void FindDoors(); // the rest of the walk at once (tests)
+    // Every frame while co-op runs: the level looked through piece by piece. p_Quiet: nobody is playing just now.
+    // p_Ran: how long the mission itself has run since the last time (0: it stands still).
+    void StepLevel(double p_Ran, bool p_Quiet);
     void CollectDoorChanges(std::vector<coop::ItemChange>& p_Out);
     void ApplyPeerDoor(const coop::ItemChange& p_Change);
     void ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&)>& p_Do) const;
@@ -510,6 +604,14 @@ public:
     };
     std::unordered_map<uint64_t, PinnedItem> m_PinnedItems;
     void HoldPinnedItems();
+    // Things thrown, put down or let fall, on their way (coop/Flights.h, 0.15.0 sync fix 23).
+    void TellFlights();
+    void ApplyPeerFlight(const std::string& p_Text);
+    void HoldFlights();
+    std::unordered_map<uint64_t, coop::FlightTold> m_FlightTold;
+    std::unordered_map<uint64_t, coop::Flight> m_Flights;
+    double m_NextFlightLook = 0.0;
+    double m_QuickScanUntil = -100.0;
     uint64_t m_BodyDragTestId = 0;
     double m_BodyDragTestUntil = 0.0;
     void UpdateBodyDragTest();
@@ -567,6 +669,8 @@ public:
         uint32_t ticket = 0;
         int attach = 0; // EAttachLocation
         bool weapon = false;
+        double hiddenAt = -100.0;   // when it was put out of sight
+        double hiddenLook = -100.0; // when its parts were last looked at since
     };
     static StandInSlot BackSlot() {
         StandInSlot s_Slot;
@@ -606,8 +710,13 @@ public:
         coop::Transform xf;
         double at = -100.0;
         double lookedUpAt = -100.0;
+        double placedAt = -100.0; // its body, that is (see SetNpcTransform)
     };
     std::unordered_map<uint64_t, NpcPin> m_NpcPins;
+    float FromOur47(const coop::Vec3& p_Pos);
+    double m_Our47At = -1.0;
+    bool m_Our47Known = false;
+    coop::Vec3 m_Our47Pos;
     NpcPin m_PartnerPin; // the partner's stand-in, while the partner's pose arrives
     std::vector<PoseHook::Pin> m_PinScratch;
     float m_PinTestYaw = 0.f; // test: puppets are put down turned by this many degrees
@@ -684,6 +793,7 @@ public:
     // just knocked out. IsPacified() doesn't say so.
     void NotePacified(const std::string& p_EventJson, bool p_Pacified);
     bool KilledHere(uint64_t p_Id) const override;
+    bool KillProven(uint64_t p_Id) const override;
     // Nothing solid between, by the game's collision (glass doesn't block): an NPC's sight.
     bool LineOfSight(const coop::Vec3& p_From, const coop::Vec3& p_To) const override;
     // The game's Kill events of the last seconds, by the victim's name (the event has no id).
@@ -729,6 +839,112 @@ public:
     std::deque<Toast> CopyHistory() const;
     void SetClock(double p_Now) { m_Now = p_Now; }
 
+    // ---- Guns, gadgets and tools (SdkWorldGear.inl, 0.15.0 sync fix 26) ----
+    // From the game's hooks, on any thread.
+    void OnWeaponFired(ZHM5ItemWeapon* p_Weapon);
+    bool HitForPartner(const void* p_HitInfo); // true: it does nothing here
+    // Each: [guns] shots, [guns] npc_guns, [gadgets] shared.
+    void SetGearRules(bool p_Shots, bool p_NpcGuns, bool p_Gadgets) {
+        m_ShareShots = p_Shots;
+        m_ShareNpcGuns = p_NpcGuns;
+        m_ShareGadgets = p_Gadgets;
+    }
+    // NPCs we run that are sick (true) or lured somewhere (false): ours until that is over.
+    std::vector<std::pair<uint64_t, bool>> TakeErrands();
+    std::string DescribeGear() const;
+    // TEST VERSION: a bullet of the partner's that lands in an NPC here leaves its wound and blood (the hit is
+    // "taken" as far as the bullet knows, and hurts no one). [guns] wounds.
+    bool m_ShowWounds = true;
+    // Whether that hit, one of HitForPartner's, was a bullet's.
+    bool BulletForPartner(const void* p_HitInfo);
+    // Not kept for a partner who is still loading in: shots and the like are over by then.
+    void ForgetMoments();
+    static void PrepareGear(); // the game's code for it looked up, before any mission
+
+private:
+    struct FiredShot {
+        ZActor* actor = nullptr; // who fired, when it wasn't our 47
+        bool ours = false;
+        bool aimed = false;
+        coop::Vec3 from, at;
+    };
+    // A weapon fired here for the partner: what it hits is theirs.
+    struct FiredFor {
+        uint64_t who = 0;
+        const void* weapon = nullptr; // its entity
+        const void* raw = nullptr;    // itself
+        double shotAt = 0.0, until = 0.0;
+        bool sounding = false;
+    };
+    struct PeerLine {
+        coop::Vec3 from, to;
+        double until = 0.0;
+    };
+    struct PeerGun {
+        bool out = false;
+        int tries = 0;
+        double next = 0.0;
+        double heardAt = 0.0;
+    };
+    struct WatchedItem {
+        uint64_t id = 0;
+        std::string repo;
+        coop::Vec3 pos;
+        double oursAt = -100.0;
+        uint64_t spilled = 0; // a puddle of ours, as the partner knows it
+        uint32_t round = 0;
+        int triggers = 0;
+        bool parts = false;
+        bool blast = false; // one of them hurts
+    };
+    struct GunCounts {
+        uint32_t wounds = 0, told = 0, npcTold = 0, fired = 0, shown = 0, noGun = 0, moved = 0, itemsTold = 0, itemsDone = 0, blows = 0;
+        std::atomic<uint32_t> spared { 0 };
+    };
+    void TellShots();
+    coop::Shot WhereItGoes(const FiredShot& p_Shot, uint64_t p_Who) const;
+    void ApplyPeerShots(const std::string& p_Text);
+    ZHM5ItemWeapon* WeaponOf(uint64_t p_Who, ZActor*& p_Actor, ZEntityRef& p_Ref);
+    void FirePeerShots();
+    void FireFor(ZActor* p_Actor, ZHM5ItemWeapon* p_Weapon, const ZEntityRef& p_Ref, const coop::Shot& p_Shot);
+    void AddBlast(const coop::Vec3& p_At);
+    void WatchGuns();
+    void RetellGuns();
+    void ApplyPeerGuns(const std::string& p_Text);
+    void WatchItems(std::vector<coop::ItemChange>& p_Out);
+    void TellItemWords();
+    void ApplyPeerItemWord(const std::string& p_Text);
+    void ApplyItemWords();
+    void ApplyPeerBlow(const std::string& p_Text);
+    void ApplyPeerHack(const std::string& p_Text);
+    void ClearGear();
+    bool m_ShareShots = true, m_ShareNpcGuns = true, m_ShareGadgets = true;
+    bool m_GunsFaulted = false;
+    std::mutex m_GunMutex; // the six after it: the game's hooks use them too
+    std::vector<FiredShot> m_FiredShots;
+    std::vector<FiredFor> m_FiredFor;
+    std::vector<coop::Blast> m_Blasts;
+    std::vector<PeerLine> m_PeerLines;
+    std::vector<std::pair<ItemWatch::Part, uint32_t>> m_ItemsHeard;
+    std::unordered_set<const void*> m_InCase; // items in a briefcase (coop::c_IntoCasePin)
+    std::atomic<bool> m_PartnerFire { false }; // any of m_FiredFor and m_Blasts
+    coop::ShotBatch m_ShotsOut;
+    std::vector<std::pair<coop::Shot, double>> m_ShotsIn;
+    std::unordered_map<uint64_t, coop::GunSeen> m_GunsSeen;
+    std::unordered_map<uint64_t, PeerGun> m_PeerGuns;
+    double m_NextGunLook = 0.0, m_NextErrandLook = 0.0;
+    std::unordered_map<const void*, WatchedItem> m_WatchedItems;
+    std::unordered_map<const void*, std::pair<WatchedItem, double>> m_ItemsGone;
+    std::vector<std::pair<coop::ItemWord, double>> m_ItemWordsIn;
+    coop::ItemWords m_ItemWords;
+    std::unordered_map<uint64_t, ZEntityRef> m_Hacks;    // by their place in the scene
+    std::unordered_map<const void*, uint64_t> m_HackKeys;
+    uint32_t m_ItemRound = 0;
+    size_t m_GadgetsSeen = 0;
+    bool m_GadgetsLogged = false, m_ItemListener = false;
+    GunCounts m_GunCount;
+
+public:
     static bool IsMissionScene(const std::string& p_Scene);
     static coop::Transform ToTransform(const SMatrix& p_Matrix);
     static SMatrix ToMatrix(const coop::Transform& p_Xf);
@@ -818,6 +1034,8 @@ private:
     std::unordered_map<uint64_t, TrackedItem> m_Items;
     std::unordered_set<uint64_t> m_PeerHeldItems;
     double m_NextItemScan = 0.0;
+    double m_NextDoorScan = 0.0, m_NextBodyScan = 0.0;
+    void CollectOwnItems(std::vector<coop::ItemChange>& p_Out);
     class ZHM5Item* FindItem(uint64_t p_Id, ZEntityRef& p_Ref) const;
     // Every item placed in the scene, by its place in the scene (as doors are, see
     // ForEachSceneEntity): an item's own entity id repeats for each copy of its template (the
@@ -843,8 +1061,13 @@ private:
         std::string repo;
         double askedAt = 0.0;
         bool hidden = false;
+        double wentOffAt = -100.0; // it blew up, broke, hissed (sync fix 26): let it finish...
+        double removeAt = -1.0;    // ...and gone then
+        bool seen = false;         // among the world's items at the last look
     };
     std::unordered_map<uint64_t, ItemCopy> m_Copies;
+    // Not touched once the game has taken it out of the world by itself (a grenade, sync fix 26).
+    static bool InWorld(const ZEntityRef& p_Item);
     // Spawns waiting for the stand-in (copies are made through it), with until when.
     std::vector<std::pair<double, std::string>> m_PendingSpawns;
     void OnCopyCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item);
@@ -949,8 +1172,7 @@ private:
     float m_GlowColour[3] { 0.71f, 0.40f, 1.0f };
     int m_GlowColoured = 0;          // render settings recoloured in this scene
     size_t m_GlowBricks = 0;         // the scene's parts loaded when they were last looked for
-    int m_GlowTries = 0;
-    int m_GlowScans = 0;
+    double m_GlowLookAt = 0.0;
     std::unordered_map<uint64_t, void*> m_PosedAnimators; // whose animator each posed puppet's slot is for
     double m_GlowColouredAt = -100.0;
     coop::Vec3 m_VictimPickPrev {};  // our 47 at the last victim pick (its speed)
@@ -965,10 +1187,10 @@ private:
     // the logs: the sync check names the targets and the NPCs in one game only). Per scene.
     mutable std::unordered_map<uint64_t, std::string> m_NpcNames;
     // Puppet placings since the perf line last asked: set, and left (already standing there).
-    std::atomic<uint32_t> m_Places { 0 }, m_PlacesSkipped { 0 };
+    std::atomic<uint32_t> m_Places { 0 }, m_PlacesSkipped { 0 }, m_PlacesLater { 0 };
 
 public:
-    std::pair<uint32_t, uint32_t> TakePlaceStats() { return { m_Places.exchange(0), m_PlacesSkipped.exchange(0) }; }
+    std::tuple<uint32_t, uint32_t, uint32_t> TakePlaceStats() { return { m_Places.exchange(0), m_PlacesSkipped.exchange(0), m_PlacesLater.exchange(0) }; }
 
 private:
     mutable std::unordered_set<uint64_t> m_TargetIds;

@@ -33,6 +33,11 @@ std::atomic<void*> g_Extras[c_Extras] {};
 std::vector<PoseHook::Bone> g_ExtraPoses[c_Extras];
 std::vector<PoseHook::Bone> g_ExtraNative[c_Extras]; // the target's own first bones, before ours
 uint32_t g_ExtraNativeCount[c_Extras] {};
+// Each slot's pose has a lock of its own (g_Mutex says which slot is whose): the game works out its characters'
+// skeletons on many threads at once, and with one lock for all they stood in line behind each other, 100 characters
+// a frame, and behind the main thread putting in the partner's poses (sync fix 29).
+std::mutex g_ExtraLocks[c_Extras];
+std::mutex g_WatchedLocks[c_Watched];
 std::atomic<void*> g_Watched[c_Watched] {};
 std::vector<PoseHook::Bone> g_WatchedPoses[c_Watched];
 bool g_WatchedFresh[c_Watched] {};
@@ -258,14 +263,19 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         return;
     }
 
-    std::lock_guard s_Lock(g_Mutex);
-
     if (s_Watched >= 0) {
-        g_WatchedPoses[s_Watched].assign(s_Bones, s_Bones + s_Count);
-        g_WatchedFresh[s_Watched] = true;
+        std::lock_guard s_Lock(g_WatchedLocks[s_Watched]);
+
+        // (Another's by now? Then it isn't this one's pose that is asked for.)
+        if (p_This == g_Watched[s_Watched].load(std::memory_order_relaxed)) {
+            g_WatchedPoses[s_Watched].assign(s_Bones, s_Bones + s_Count);
+            g_WatchedFresh[s_Watched] = true;
+        }
     }
 
     if (s_Source >= 0) {
+        std::lock_guard s_Lock(g_Mutex);
+
         if (s_Source == 0)
             g_SourceCount = s_Count;
 
@@ -273,17 +283,21 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         g_SourceFresh[s_Source] = true;
     }
 
-    if (s_Extra >= 0 && p_This == g_Extras[s_Extra].load(std::memory_order_relaxed)) {
-        const auto& s_Pose = g_ExtraPoses[s_Extra];
-        const uint32_t s_Copy = std::min<uint32_t>(s_Count, static_cast<uint32_t>(s_Pose.size()));
-        g_ExtraNative[s_Extra].assign(s_Bones, s_Bones + s_Count);
-        g_ExtraNativeCount[s_Extra] = s_Count;
+    if (s_Extra >= 0) {
+        std::lock_guard s_Lock(g_ExtraLocks[s_Extra]);
 
-        for (uint32_t i = 0; i < s_Copy; ++i) {
-            WriteRotation(s_Bones[i], s_Pose[i].rot);
+        if (p_This == g_Extras[s_Extra].load(std::memory_order_relaxed)) {
+            const auto& s_Pose = g_ExtraPoses[s_Extra];
+            const uint32_t s_Copy = std::min<uint32_t>(s_Count, static_cast<uint32_t>(s_Pose.size()));
+            g_ExtraNative[s_Extra].assign(s_Bones, s_Bones + s_Count);
+            g_ExtraNativeCount[s_Extra] = s_Count;
 
-            if (i < 2)
-                std::memcpy(s_Bones[i].pos, s_Pose[i].pos, sizeof(s_Bones[i].pos));
+            for (uint32_t i = 0; i < s_Copy; ++i) {
+                WriteRotation(s_Bones[i], s_Pose[i].rot);
+
+                if (i < 2)
+                    std::memcpy(s_Bones[i].pos, s_Pose[i].pos, sizeof(s_Bones[i].pos));
+            }
         }
     }
 
@@ -292,6 +306,7 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         ApplyPin(s_Bones[0], s_Pin, p_World);
 
     if (s_IsTarget) {
+        std::lock_guard s_Lock(g_Mutex);
         g_TargetCalls.fetch_add(1, std::memory_order_relaxed);
         g_TargetCount = s_Count;
         g_TargetNative.assign(s_Bones, s_Bones + s_Count);
@@ -439,7 +454,7 @@ bool PoseHook::TakeSourcePose(std::vector<Bone>& p_Out, size_t p_Channel) {
     return true;
 }
 
-bool PoseHook::SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose) {
+bool PoseHook::SetPoseFor(void* p_Animator, std::vector<Bone>& p_Pose) {
     if (!p_Animator)
         return false;
 
@@ -448,7 +463,8 @@ bool PoseHook::SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose) {
 
     for (size_t i = 0; i < c_Extras; ++i) {
         if (g_Extras[i] == p_Animator) {
-            g_ExtraPoses[i] = p_Pose;
+            std::lock_guard s_Slot(g_ExtraLocks[i]);
+            g_ExtraPoses[i].swap(p_Pose);
             return true;
         }
 
@@ -459,7 +475,9 @@ bool PoseHook::SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose) {
     if (s_Free < 0)
         return false;
 
-    g_ExtraPoses[s_Free] = p_Pose;
+    std::lock_guard s_Slot(g_ExtraLocks[s_Free]);
+    g_ExtraPoses[s_Free].swap(p_Pose);
+    g_ExtraNativeCount[s_Free] = 0; // (what the one before it left there)
     g_Extras[s_Free] = p_Animator;
     return true;
 }
@@ -481,6 +499,7 @@ void PoseHook::SetWatched(const std::vector<void*>& p_Animators) {
     // (an NPC walking towards the partner kept losing its pose, and walked on its own legs there).
     for (size_t i = 0; i < c_Watched; ++i) {
         if (g_Watched[i] && std::find(p_Animators.begin(), p_Animators.end(), g_Watched[i].load()) == p_Animators.end()) {
+            std::lock_guard s_Slot(g_WatchedLocks[i]);
             g_Watched[i] = nullptr;
             g_WatchedFresh[i] = false;
         }
@@ -501,6 +520,7 @@ void PoseHook::SetWatched(const std::vector<void*>& p_Animators) {
         }
 
         if (!s_Have && s_Free >= 0) {
+            std::lock_guard s_Slot(g_WatchedLocks[s_Free]);
             g_WatchedFresh[s_Free] = false;
             g_Watched[s_Free] = s_Want;
         }
@@ -511,7 +531,12 @@ bool PoseHook::WatchedPose(void* p_Animator, std::vector<Bone>& p_Out) {
     std::lock_guard s_Lock(g_Mutex);
 
     for (size_t i = 0; i < c_Watched; ++i) {
-        if (p_Animator && g_Watched[i] == p_Animator && g_WatchedFresh[i]) {
+        if (p_Animator && g_Watched[i] == p_Animator) {
+            std::lock_guard s_Slot(g_WatchedLocks[i]);
+
+            if (!g_WatchedFresh[i])
+                return false;
+
             p_Out = g_WatchedPoses[i];
             return !p_Out.empty();
         }
@@ -605,6 +630,7 @@ uint32_t PoseHook::NativePoseOf(void* p_Animator, std::vector<Bone>& p_Out) {
 
     for (size_t i = 0; i < c_Extras; ++i) {
         if (g_Extras[i] == p_Animator) {
+            std::lock_guard s_Slot(g_ExtraLocks[i]);
             p_Out = g_ExtraNative[i];
             return g_ExtraNativeCount[i];
         }

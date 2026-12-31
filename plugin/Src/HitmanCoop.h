@@ -22,6 +22,7 @@ class ZTemplateEntityFactory;
 #include "TestChannel.h"
 #include "Updater.h"
 #include "coop/ClockSync.h"
+#include "coop/FramePace.h"
 #include "coop/SharedDice.h"
 #include "coop/AutoSession.h"
 #include "coop/GameEvents.h"
@@ -62,6 +63,33 @@ private:
     static std::string FileVersionOf(const std::string& p_Path);
     // The 10-second performance line (frame time, what the mod costs, the AI it skips).
     void LogPerf(double p_Now, double p_FrameGap, double p_ModMs);
+
+    // The even frame rate of two games on one PC, and the player's own limit (coop/FramePace.h).
+    coop::FramePace m_Pace;
+    coop::FrameGrid m_Grid;
+    double m_FrameWaited = 0.0; // s, in all
+    double PaceFrame();
+    std::string PaceText() const;
+    std::atomic<float> m_ShownFps { 0.f }, m_ShownTheirFps { 0.f }; // for the menu
+    std::atomic<bool> m_ShownHeld { false };
+    std::atomic<bool> m_EvenFramesSetting { true };
+    std::atomic<float> m_FrameLimitSetting { 0.f };
+    // The PC short of memory: how much is left (GB; below 0: enough), told once.
+    void WatchMemory();
+    std::atomic<float> m_MemoryLow { -1.f };
+    int m_MemoryLowSeen = 0;
+    bool m_MemoryTold = false;
+    std::unique_ptr<coop::Worker> m_LookAhead; // looks up the game's code as it starts (Patterns.h)
+
+    // Settings on their way to HitmanCoop.ini. The mod loader writes the whole file for each one it is given, and all
+    // 90 were given it, every two minutes and at each click in the menu: now only what changed, one a frame.
+    std::map<std::pair<std::string, std::string>, std::string> m_KeptSettings; // what the file has or is about to
+    std::set<std::pair<std::string, std::string>> m_ToSave;
+    void Keep(const char* p_Section, const std::string& p_Name, const std::string& p_Value);
+    void WriteSettings();
+    void KeepInt(const char* p_Section, const char* p_Name, int64_t p_Value) { Keep(p_Section, p_Name, std::to_string(p_Value)); }
+    void KeepBool(const char* p_Section, const char* p_Name, bool p_Value) { Keep(p_Section, p_Name, p_Value ? "true" : "false"); }
+    void KeepDouble(const char* p_Section, const char* p_Name, double p_Value) { Keep(p_Section, p_Name, std::to_string(p_Value)); }
     struct PerfWindow {
         double since = -1.0;
         uint32_t frames = 0;
@@ -245,6 +273,7 @@ private:
     SdkWorld m_World;
     std::unique_ptr<coop::Session> m_Session;
     std::string m_GameVersion;
+    std::string m_GearLogged; // the last line about shots and gadgets in the log
     std::string m_LanAddress;
     std::string m_TailscaleAddress;
     bool m_FrameUpdateRegistered = false;
@@ -317,13 +346,16 @@ private:
     void DrawWhatsNew();
     void DrawToasts();
     void DrawWindow(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay);
-    void DrawHeader(const coop::SessionStatus& p_Status, bool p_InMission);
+    void DrawHeader(const coop::SessionStatus& p_Status);
     void StatusLine(const coop::SessionStatus& p_Status, bool p_InMission, ImVec4& p_Colour, std::string& p_Text) const;
     void DrawSteamFriends(bool p_Hosting);
     void DrawJoinBox();
     // The window key's name for messages ("F2").
     static std::string WindowKey();
-    void DrawPlayTab(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay);
+    void DrawHome(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay);
+    void DrawSession(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay, float p_Width);
+    void DrawQuickSettings(float p_Width);
+    bool DrawTestSettings(bool p_Full);
     void DrawChatTab(const coop::SessionStatus& p_Status);
     void DrawMissionTab(const coop::SessionStatus& p_Status);
     void DrawSettingsTab();
@@ -367,9 +399,13 @@ private:
     // Co-op through Steam (SteamLink): when it was last tried (until Steam is signed in).
     double m_SteamTriedAt = -100.0;
     bool m_SteamTold = false;
-    // The CO-OP window: the page shown (Play, Chat, Mission, Settings, Controls, About), a Steam
-    // invite waiting for hosting to start, and the join box to focus.
+    // The co-op menu: the page shown (Home, Chat, Mission, Settings, Keys, Help), the group of settings, whether
+    // the connection's details are open, the window's size as last set; a Steam invite waiting for hosting to
+    // start, and the join box to focus.
     int m_Page = 0;
+    int m_SettingsPage = 0;
+    bool m_ShowLink = false;
+    ImVec2 m_WindowSize { 0.f, 0.f };
     uint64_t m_PendingInvite = 0;
     bool m_PendingOverlayInvite = false;
     bool m_FocusJoin = false;
@@ -444,7 +480,13 @@ private:
     float m_RadarSize = 1.f;
     int m_MaxMarks = 1;
     int m_MarkSeconds = 20;
-    int m_SyncQuality = 1;    // low, normal, high, split-screen/LAN
+    int m_SyncQuality = 4;    // low, normal, high, all of it; 4: found out by itself (coop/LinkGrade.h)
+    bool m_EvenFrames = true; // split-screen: the two games kept at the same frame rate
+    int m_FrameLimit = 0;     // the player's own: c_FrameLimits
+    static constexpr int c_FrameLimits[] = { 0, 60, 72, 90, 120, 144 };
+    // What one game does that shows in the other ([guns] shots, npc_guns, [gadgets] shared), and how the people in
+    // the mission notice and join in ([npcs] join_fights, own_eyes).
+    bool m_ShareShots = true, m_ShareNpcGuns = true, m_ShareGadgets = true, m_JoinFights = true, m_OwnEyes = true;
     float m_Colour[3] = { 0.43f, 0.78f, 1.f };
     char m_QuickBuffers[8][64] {};
     bool m_Sounds = true;
@@ -463,7 +505,8 @@ private:
     std::atomic<bool> m_MapNoPauseSetting { false };
     std::atomic<bool> m_TargetAssistSetting { false };
     std::atomic<bool> m_FeetSetting { false };
-    std::atomic<int> m_SyncQualitySetting { 1 };
+    std::atomic<int> m_SyncQualitySetting { 4 };
+    std::atomic<uint32_t> m_SharedSetting { 31 }; // the five above, a bit each
     std::atomic<int> m_MaxMarksSetting { 1 };
     std::atomic<int> m_MarkSecondsSetting { 20 };
     std::atomic<uint32_t> m_ColourSetting { 0 };

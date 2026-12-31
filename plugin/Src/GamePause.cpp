@@ -1,6 +1,7 @@
 #include "GamePause.h"
 
 #include "CrashGuards.h"
+#include "Patterns.h"
 
 #include <Windows.h>
 
@@ -17,8 +18,7 @@ namespace {
     // A menu asking for a pause (3.280.0: inlined at four places, all alike):
     //   lea rdx,[rsp+20h]; lea rcx,[requests]; call Find; cmp eax,-1; jne
     //   lea rdx,[rsp+20h]; lea rcx,[requests]; call PushBack; mov byte ptr [changed],1
-    constexpr const char* c_Request =
-        "48 8D 54 24 20 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 F8 FF 75 ?? 48 8D 54 24 20 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 01";
+    constexpr const char* c_Request = Patterns::PauseRequest;
 
     using FindFn = int32_t (*)(void* p_Requests, const ZString* p_Name);
     using PushFn = void (*)(void* p_Requests, const ZString* p_Name);
@@ -82,7 +82,7 @@ namespace {
 
 namespace {
     // Registered under the hash of its name: lea rax,[RestartLevel]; mov dword ptr [..],CRC32("RestartLevel")
-    constexpr const char* c_RestartRegistration = "48 8D 05 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 3E AE 2B 50";
+    constexpr const char* c_RestartRegistration = Patterns::RestartRegistration;
     using RestartFn = void (*)();
     RestartFn g_Restart = nullptr;
     bool g_RestartLooked = false;

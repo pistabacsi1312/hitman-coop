@@ -5,6 +5,8 @@
 #include "Log.h"
 
 #include <Windows.h>
+
+#include <cstddef>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -30,6 +32,8 @@ namespace {
         int32_t size;
         uint32_t connection;
         Identity peer;
+        int64_t connectionData;
+        int64_t cameAt; // by Steam's own clock (GetLocalTimestamp), microseconds
     };
 
     // GameRichPresenceJoinRequested_t (k_iSteamFriendsCallbacks + 37): a friend's "Join Game", or an
@@ -108,6 +112,7 @@ namespace {
         bool (*CloseSessionWithUser)(void*, const Identity*) = nullptr;
         void (*MessageRelease)(Message*) = nullptr;
         void (*InitRelayNetworkAccess)(void*) = nullptr;
+        int64_t (*GetLocalTimestamp)(void*) = nullptr; // (not in every version: then packets count from when they are read)
         void (*IdentitySetSteamID64)(Identity*, uint64_t) = nullptr;
         uint64_t (*IdentityGetSteamID64)(const Identity*) = nullptr;
     };
@@ -117,7 +122,11 @@ namespace {
     constexpr int c_Channel = 0;
     constexpr const char* c_JoinPrefix = "+hitmancoop_join ";
 
+    static_assert(offsetof(Message, cameAt) == 160, "as Steam lays it out");
+
     Api g_Api;
+    double (*g_Clock)() = nullptr;
+    std::atomic<bool> g_FriendsWanted { true };
     std::atomic<bool> g_Started = false;
     std::string g_Why = "not started";
     std::mutex g_Mutex; // everything below
@@ -252,6 +261,13 @@ namespace {
             }
 
             Message* s_Message = m_Batch[m_Next++];
+            m_Arrival = -1.0;
+
+            // How long it lay in Steam's hands before this frame got to it.
+            if (g_Api.GetLocalTimestamp && s_Message->cameAt > 0 && g_Clock)
+                if (const double s_Lay = static_cast<double>(g_Api.GetLocalTimestamp(g_Api.netUtils) - s_Message->cameAt) / 1e6; s_Lay >= 0.0 && s_Lay < 30.0)
+                    m_Arrival = g_Clock() - s_Lay;
+
             const int s_Size = static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(0, s_Message->size)), p_Capacity));
             std::memcpy(p_Buffer, s_Message->data, static_cast<size_t>(s_Size));
             p_From = coop::Endpoint::Steam(g_Api.IdentityGetSteamID64(&s_Message->peer));
@@ -263,7 +279,10 @@ namespace {
             return s_Size;
         }
 
+        double LastArrival() const override { return m_Arrival; }
+
     private:
+        double m_Arrival = -1.0;
         Message* m_Batch[32] = {};
         int m_Count = 0;
         int m_Next = 0;
@@ -406,6 +425,7 @@ bool Start() {
     }
 
     g_Api.InitRelayNetworkAccess(g_Api.netUtils);
+    Find(g_Api.GetLocalTimestamp, "SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp");
 
     auto s_Join = std::make_unique<Callback<JoinRequested, void (*)(const JoinRequested&)>>(&OnJoinRequested);
     auto s_Session = std::make_unique<Callback<SessionRequest, void (*)(const SessionRequest&)>>(&OnSessionRequest);
@@ -564,7 +584,7 @@ void Update(double p_Now) {
             g_PresenceAt = p_Now;
             s_Presence = true;
         }
-        if (p_Now - g_FriendsAt > 4.0) {
+        if (p_Now - g_FriendsAt > (g_FriendsWanted ? 4.0 : 60.0)) {
             g_FriendsAt = p_Now;
             s_Friends = true;
         }
@@ -576,6 +596,10 @@ void Update(double p_Now) {
     if (s_Friends)
         RefreshFriends();
 }
+
+void SetFriendsWanted(bool p_Wanted) { g_FriendsWanted = p_Wanted; }
+
+void SetClock(double (*p_Now)()) { g_Clock = p_Now; }
 
 std::unique_ptr<coop::IDatagramSocket> OpenSocket() {
     if (!Available())

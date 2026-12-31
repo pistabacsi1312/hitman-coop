@@ -19,6 +19,10 @@ namespace CoopLog {
 // Starts this session's log at p_Path (the last one renamed to p_Previous first). Lines written
 // before this are kept and written first.
 void Open(const std::string& p_Path, const std::string& p_Previous);
+// The game is going down: what is on its way to the file gets there first (a fifth of a second at most).
+void Rescue();
+// The game closes: everything written, the log's thread ended.
+void Close();
 const std::string& Path();
 
 void SetLevel(coop::LogLevel p_Level);

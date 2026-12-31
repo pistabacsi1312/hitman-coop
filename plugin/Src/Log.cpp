@@ -1,12 +1,17 @@
 #include "Log.h"
 #include "BlackBox.h"
 
+#include "coop/Socket.h"
+
 #include <Windows.h>
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -21,6 +26,47 @@ bool g_ShowAddresses = false;
 double (*g_GameClock)() = nullptr;
 std::function<void(const std::string&)> g_Mirror;
 std::vector<std::string> g_Early; // lines written before Open
+
+// The lines on their way to the file: a thread of the log's own writes them (sync fix 29). Written at once by whoever
+// had something to say, each was a wait for the disk in the middle of a frame, nothing on most days and a tenth of a
+// second when Windows was busy putting memory on that disk (a PC with two games on it is).
+std::string g_Waiting;          // under g_Mutex
+std::condition_variable g_Some;
+std::mutex g_FileMutex;         // g_File, while it is written to
+std::atomic<bool> g_Stop { false };
+std::atomic<uint64_t> g_Made { 0 }, g_Written { 0 }; // lines
+std::unique_ptr<coop::Worker> g_Writer;
+
+void WriteOut(std::string& p_Lines) {
+    if (p_Lines.empty())
+        return;
+
+    std::lock_guard s_Lock(g_FileMutex);
+
+    if (g_File) {
+        std::fwrite(p_Lines.data(), 1, p_Lines.size(), g_File);
+        std::fflush(g_File);
+    }
+
+    p_Lines.clear();
+}
+
+void RunWriter() {
+    std::string s_Lines;
+    uint64_t s_Made = 0;
+
+    while (!g_Stop) {
+        {
+            std::unique_lock s_Lock(g_Mutex);
+            g_Some.wait_for(s_Lock, std::chrono::milliseconds(500), [] { return !g_Waiting.empty() || g_Stop; });
+            s_Lines.swap(g_Waiting);
+            s_Made = g_Made;
+        }
+
+        WriteOut(s_Lines);
+        g_Written = s_Made;
+    }
+}
 
 // A long session at info is well under 1 MB; these only stop a runaway.
 uint64_t CapFor(coop::LogLevel p_Level) {
@@ -60,17 +106,21 @@ void Emit(const std::string& p_Line) {
     if (g_Full)
         return;
 
-    std::fputs(p_Line.c_str(), g_File);
-    std::fputc('\n', g_File);
+    g_Waiting += p_Line;
+    g_Waiting += '\n';
     g_Bytes += p_Line.size() + 1;
 
     if (g_Bytes > CapFor(static_cast<coop::LogLevel>(g_Level.load()))) {
-        std::fputs("(log full: nothing more is written this session; lower [log] level to log less)\n", g_File);
+        g_Waiting += "(log full: nothing more is written this session; lower [log] level to log less)\n";
         g_Full = true;
     }
 
-    // Each line at once: a crash must not take the last lines with it.
-    std::fflush(g_File);
+    ++g_Made;
+
+    if (g_Writer)
+        g_Some.notify_one();
+    else
+        WriteOut(g_Waiting); // no thread: as before
 }
 } // namespace
 
@@ -144,6 +194,12 @@ std::string MaskAddresses(std::string_view p_Text) {
 
 void Open(const std::string& p_Path, const std::string& p_Previous) {
     std::lock_guard s_Lock(g_Mutex);
+    std::lock_guard s_FileLock(g_FileMutex);
+
+    if (!g_Writer) {
+        g_Stop = false;
+        g_Writer = coop::Worker::Start(&RunWriter);
+    }
 
     if (g_File) {
         std::fclose(g_File);
@@ -171,6 +227,23 @@ void Open(const std::string& p_Path, const std::string& p_Previous) {
 
     g_Early.clear();
     std::fflush(g_File);
+}
+
+void Rescue() {
+    // (The writing thread goes on while the one that crashed is held here.)
+    for (int i = 0; i < 40 && g_Written < g_Made && g_Writer; ++i) {
+        g_Some.notify_one();
+        Sleep(5);
+    }
+}
+
+void Close() {
+    g_Stop = true;
+    g_Some.notify_one();
+    g_Writer.reset(); // waits for it
+    std::lock_guard s_Lock(g_Mutex);
+    WriteOut(g_Waiting);
+    g_Written = g_Made.load();
 }
 
 const std::string& Path() {

@@ -1,5 +1,8 @@
 #include "MemoryNote.h"
 #include "HitmanCoop.h"
+#include "FrameParts.h"
+#include "FrameWait.h"
+#include "Patterns.h"
 #include "SplitScreenInput.h"
 #include "CoopText.h"
 #include "SteamLink.h"
@@ -9,9 +12,12 @@
 #include "ScriptDice.h"
 #include "WorldScript.h"
 #include "CrashGuards.h"
+#include "Eyes.h"
 #include "GamePause.h"
 #include "Log.h"
 #include "PoseHook.h"
+#include "HeroHits.h"
+#include "ItemWatch.h"
 #include "TypeDump.h"
 
 #include <Windows.h>
@@ -41,6 +47,8 @@
 #include <Glacier/ZScene.h>
 
 #include "OnlineWatch.h"
+
+#include "coop/LiveSocket.h"
 
 #ifndef COOP_DEFAULT_RELAY
 #define COOP_DEFAULT_RELAY ""
@@ -153,21 +161,33 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
             s_Pins.aligned, s_Pins.unusable,
             s_Pins.layout == 0 ? ", world matrix not recognised yet" : PoseHook::PinsOn() ? "" : ", switched off");
 
-    const auto [s_Places, s_PlacesLeft] = m_World.TakePlaceStats();
+    const auto [s_Places, s_PlacesLeft, s_PlacesLater] = m_World.TakePlaceStats();
+    const std::string s_Parts = FrameParts::TakeAverages();
 
     if (CoopLog::On(coop::LogLevel::Info) && w.frames > 0)
         CoopLog::Fmt(coop::LogLevel::Info, "perf",
             "%.0f fps (frames %.1f ms on average, the slowest %.0f ms), the mod %.2f ms a frame (the slowest %.1f ms)%s | in a mission: %s, "
-            "%zu puppets, their AI skipped %u times, placed %.0f/s (%.0f/s already standing there)%s%s",
+            "%zu puppets, their AI skipped %u times, placed %.0f/s (%.0f/s already standing there, %.0f/s far enough to follow later)%s%s",
             w.frames / s_Span, w.frameSum / w.frames * 1000.0, w.frameMax * 1000.0, w.modSum / w.frames, w.modMax,
-            m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow, s_Places / s_Span, s_PlacesLeft / s_Span,
+            m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow, s_Places / s_Span, s_PlacesLeft / s_Span, s_PlacesLater / s_Span,
             s_Puppets > 0 && s_SkippedNow == 0 ? " (PUPPETS' AI ISN'T BEING SKIPPED: they run their own AI against the partner's positions)" : "",
             s_PinText);
 
+    // The mod's own parts, and the even frame rate.
+    if (CoopLog::On(coop::LogLevel::Info) && w.frames > 0 && m_World.IsInScene() && !s_Parts.empty())
+        CoopLog::Fmt(coop::LogLevel::Info, "perf", "the mod's parts, ms a frame (the longest): %s%s", s_Parts.c_str(), PaceText().c_str());
+
     // Memory, this game's and what is left on the PC and its graphics card: two games on one PC went
     // down at the same instant with no crash report (Berlin, 28 December), as running out would have it.
-    if (CoopLog::On(coop::LogLevel::Info) && m_World.IsInScene())
+    if (CoopLog::On(coop::LogLevel::Info) && m_World.IsInScene()) {
         CoopLog::Fmt(coop::LogLevel::Info, "memory", "%s", MemoryNote::Read().c_str());
+        WatchMemory();
+
+        if (std::string s_Gear = m_World.DescribeGear(); s_Gear != m_GearLogged) {
+            m_GearLogged = std::move(s_Gear);
+            CoopLog::Fmt(coop::LogLevel::Info, "guns", "%s", m_GearLogged.c_str());
+        }
+    }
 
     const uint32_t s_Empty = CrashGuards::EmptySlots();
 
@@ -179,6 +199,32 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
     w.since = p_Now;
     w.skippedThinks = s_Skipped;
     w.emptySlots = s_Empty;
+}
+
+std::string HitmanCoop::PaceText() const {
+    if (!m_Pace.even && m_Pace.limit <= 0.0)
+        return {};
+
+    char s_Text[200];
+    std::snprintf(s_Text, sizeof(s_Text), " | frame rate %.0f of the %.0f it could do%s, the partner's %.0f of %.0f", m_Pace.Fps(), m_Pace.Could(),
+        m_Pace.limit > 0.0 ? " (your limit)" : m_Pace.Cap() > 0.0 ? " (held back for the other game)" : "", m_Pace.Theirs().fps, m_Pace.Theirs().could);
+    return s_Text;
+}
+
+// Two games take 11 GB. With other programs open there was under a gigabyte left of 16, and Windows put what the
+// games needed next on the disk and fetched it back: freezes of a second in both at once, that nothing in them can
+// help (split-screen logs of 29 December). Said once, with what does help.
+void HitmanCoop::WatchMemory() {
+    const MemoryNote::Left s_Left = MemoryNote::Now();
+    const bool s_Low = s_Left.free < 1.0 || s_Left.promised < 1.5;
+    m_MemoryLow = s_Low ? static_cast<float>(std::min(s_Left.free, s_Left.promised)) : -1.f;
+
+    if (!s_Low || m_MemoryTold || ++m_MemoryLowSeen < 3)
+        return;
+
+    m_MemoryTold = true;
+    m_World.NotifyAs(SdkWorld::ToastKind::Warning, "This PC is almost out of memory. The game can freeze for a moment or close. Closing your browser and other programs helps.");
+    CoopLog::Fmt(coop::LogLevel::Warn, "memory", "almost out: %.1f GB free, %.1f GB more can be promised (page file included)", s_Left.free, s_Left.promised);
 }
 
 std::string HitmanCoop::BugReportResult() const {
@@ -307,10 +353,14 @@ void HitmanCoop::OnFrameLate(const SGameUpdateEvent&) {
     if (m_Session && m_Session->Active() && m_FrameStatus.synced) {
         m_World.PlaceStrayPuppets();
         m_World.HoldPeerProps();
+        m_World.HoldFlights();
     }
 }
 
 HitmanCoop::~HitmanCoop() {
+    m_LookAhead.reset();
+    HeroHits::Uninstall();
+    ItemWatch::SetListener({});
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
 
@@ -325,6 +375,9 @@ HitmanCoop::~HitmanCoop() {
 
     if (m_Session && m_Session->Active())
         m_Session->Leave("Game closed", Now());
+
+    m_Session.reset();
+    CoopLog::Close();
 }
 
 void HitmanCoop::Init() {
@@ -401,6 +454,20 @@ void HitmanCoop::Init() {
     CrashTrace::Install(m_Test.Enabled() ? m_Test.Path() + ".crash" : s_Crash, s_CrashHeader,
         m_Test.Enabled() ? m_Test.Path() + ".blackbox" : s_Dir + "HitmanCoop-blackbox-crash.txt", s_Dir + "HitmanCoop-crash.dmp", m_CrashDump);
     WriteLogHeader(s_Patches);
+    SteamLink::SetClock(&HitmanCoop::Now);
+
+    // Every piece of the game's code the mod will ever look for, now and on a thread of its own (Patterns.h).
+    m_LookAhead = coop::Worker::Start([] {
+        const double s_From = Now();
+
+        for (const char* s_Pattern : Patterns::All)
+            CrashGuards::FindAll(s_Pattern);
+
+        SdkWorld::PrepareGear();
+        Eyes::Known();
+        ScriptDice::CodeKnown(ScriptDice::Timer);
+        CoopLog::Fmt(coop::LogLevel::Info, "start", "the game's code looked through in %.0f ms, beside the game", (Now() - s_From) * 1000.0);
+    });
 }
 
 // The first lines of every log: everything about this PC and install a bug report needs, so nobody
@@ -542,8 +609,10 @@ void HitmanCoop::OnEngineInitialized() {
 
     // Split-screen (two copies on one PC): this copy touches the mouse pointer only while its
     // window is the one in front.
-    if (m_AutoSession.Mode() != coop::AutoMode::Off)
+    if (m_AutoSession.Mode() != coop::AutoMode::Off) {
         AppendLog(SplitScreenInput::Install(m_SplitKeyboard));
+        CoopLog::Info("split-screen", "two games on this PC: " + FrameWait::PrepareProcess());
+    }
 
     if (!Globals::GameLoopManager)
         return;
@@ -713,6 +782,8 @@ void HitmanCoop::LoadSettings() {
     // with 47's head. Off by default: an NPC in one of 47's suits crashed the game when it reacted
     // to a kill (Paris, 3.280.0). Set [partner] real_suits = true in HitmanCoop.ini to try it.
     m_World.SetHeroSuitStandIn(GetSettingBool("partner", "real_suits", false));
+    m_World.m_SuitLook = GetSettingBool("partner", "suit_look", true);
+    m_World.m_ShowWounds = GetSettingBool("guns", "wounds", true);
 
     // How hard a body the partner drags is pushed along here (1.0 = as in 12.6; 1.5 by default; 0.5
     // to 3.0). If a dragged body trails their stand-in, raise it; if it jerks or tumbles, lower it.
@@ -740,7 +811,15 @@ void HitmanCoop::LoadSettings() {
     m_RadarSize = std::clamp(static_cast<float>(GetSettingDouble("general", "radar_size", 1.0)), 0.6f, 2.f);
     m_MaxMarks = std::clamp(static_cast<int>(GetSettingInt("marks", "per_player", 1)), 1, 3);
     m_MarkSeconds = std::clamp(static_cast<int>(GetSettingInt("marks", "seconds", 20)), 10, 120);
-    m_SyncQuality = std::clamp(static_cast<int>(GetSettingInt("npcs", "sync_quality", 1)), 0, 3);
+    // (Not the older "sync_quality": what was picked there was a guess, and "automatic" is not one.)
+    m_SyncQuality = std::clamp(static_cast<int>(GetSettingInt("npcs", "detail_sent", 4)), 0, 4);
+    m_EvenFrames = GetSettingBool("frames", "even_split_screen", true);
+    m_FrameLimit = std::clamp(static_cast<int>(GetSettingInt("frames", "limit", 0)), 0, static_cast<int>(std::size(c_FrameLimits)) - 1);
+    m_ShareShots = GetSettingBool("guns", "shots", true);
+    m_ShareNpcGuns = GetSettingBool("guns", "npc_guns", true);
+    m_ShareGadgets = GetSettingBool("gadgets", "shared", true);
+    m_JoinFights = GetSettingBool("npcs", "join_fights", true);
+    m_OwnEyes = GetSettingBool("npcs", "own_eyes", true);
 
     const uint32_t s_Colour = static_cast<uint32_t>(GetSettingInt("general", "colour", 0x6EC8FF)) & 0xFFFFFF;
     m_Colour[0] = ((s_Colour >> 16) & 0xFF) / 255.f;
@@ -808,6 +887,9 @@ void HitmanCoop::ApplySettings() {
     m_TargetAssistSetting = m_TargetAssist;
     m_FeetSetting = m_Feet;
     m_SyncQualitySetting = m_SyncQuality;
+    m_EvenFramesSetting = m_EvenFrames;
+    m_FrameLimitSetting = static_cast<float>(c_FrameLimits[std::clamp(m_FrameLimit, 0, static_cast<int>(std::size(c_FrameLimits)) - 1)]);
+    m_SharedSetting = (m_ShareShots ? 1u : 0u) | (m_ShareNpcGuns ? 2u : 0u) | (m_ShareGadgets ? 4u : 0u) | (m_JoinFights ? 8u : 0u) | (m_OwnEyes ? 16u : 0u);
     m_MaxMarksSetting = m_MaxMarks;
     m_MarkSecondsSetting = m_MarkSeconds;
     m_ToastFilterSetting = (m_ToastKillFeed ? 1u : 0u) | (m_ToastChallenges ? 2u : 0u) | (m_ToastAlerts ? 4u : 0u) | (m_ToastChat ? 8u : 0u);
@@ -826,74 +908,109 @@ std::string HitmanCoop::QuickText(int p_Index) {
     return m_QuickTexts[std::clamp(p_Index, 0, 7)];
 }
 
+// One setting for the file, if it isn't what the file has already.
+void HitmanCoop::Keep(const char* p_Section, const std::string& p_Name, const std::string& p_Value) {
+    const auto [s_It, s_New] = m_KeptSettings.try_emplace({ p_Section, p_Name });
+
+    if (s_New) {
+        const ZString s_Has = GetSetting(ZString(std::string(p_Section)), ZString(std::string(p_Name)), ZString(std::string("\x01")));
+        s_It->second = std::string(s_Has.c_str(), s_Has.size());
+    }
+
+    if (s_It->second == p_Value)
+        return;
+
+    s_It->second = p_Value;
+    m_ToSave.insert(s_It->first);
+}
+
+// One a frame: the mod loader writes the whole file for each.
+void HitmanCoop::WriteSettings() {
+    if (m_ToSave.empty())
+        return;
+
+    const auto s_Key = *m_ToSave.begin();
+    m_ToSave.erase(m_ToSave.begin());
+    SetSetting(ZString(std::string(s_Key.first)), ZString(std::string(s_Key.second)), ZString(std::string(m_KeptSettings[s_Key])));
+}
+
 // UI thread only (it reads the UI's own values).
 void HitmanCoop::SaveSettings() {
-    SetSetting("general", "player_name", m_NameBuffer);
-    SetSetting("general", "last_address", m_AddressBuffer);
-    SetSetting("general", "coop_server", m_RelayBuffer);
-    SetSettingInt("general", "port", m_Port);
-    SetSettingBool("general", "follow_host_mission", m_FollowHost);
-    SetSettingBool("npcs", "correct_drift", m_CorrectNpcs);
-    SetSettingDouble("npcs", "local_bubble_metres", m_LocalBubble);
-    SetSettingBool("general", "show_notifications", m_ShowToasts);
-    SetSettingBool("general", "show_hud", m_ShowHud);
-    SetSettingBool("general", "show_name_tag", m_ShowNameTag);
-    SetSettingBool("partner", "instinct_silhouette", m_ShowSilhouette);
-    SetSettingInt("window", "page", m_Page);
+    Keep("general", "player_name", m_NameBuffer);
+    Keep("general", "last_address", m_AddressBuffer);
+    Keep("general", "coop_server", m_RelayBuffer);
+    KeepInt("general", "port", m_Port);
+    KeepBool("general", "follow_host_mission", m_FollowHost);
+    KeepBool("npcs", "correct_drift", m_CorrectNpcs);
+    KeepDouble("npcs", "local_bubble_metres", m_LocalBubble);
+    KeepBool("general", "show_notifications", m_ShowToasts);
+    KeepBool("general", "show_hud", m_ShowHud);
+    KeepBool("general", "show_name_tag", m_ShowNameTag);
+    KeepBool("partner", "instinct_silhouette", m_ShowSilhouette);
+    KeepInt("window", "page", m_Page);
     {
         std::string s_List;
 
         for (const uint64_t s_Id : m_PlayedWith)
             s_List += (s_List.empty() ? "" : ",") + std::to_string(s_Id);
 
-        SetSetting("steam", "played_with", s_List);
+        Keep("steam", "played_with", s_List);
     }
-    SetSettingBool("partner", "instinct_toggle", m_World.m_InstinctToggle);
-    SetSettingBool("general", "auto_update", m_AutoUpdate);
+    KeepBool("partner", "instinct_toggle", m_World.m_InstinctToggle);
+    KeepBool("general", "auto_update", m_AutoUpdate);
     {
         char s_Level[16];
         strncpy_s(s_Level, ToLowerCopy(coop::LogLevelName(static_cast<coop::LogLevel>(m_LogLevel))).c_str(), _TRUNCATE);
-        SetSetting("log", "level", s_Level);
+        Keep("log", "level", s_Level);
     }
-    SetSettingBool("log", "show_addresses", m_LogAddresses);
-    SetSettingBool("general", "show_marks", m_ShowMarks);
-    SetSettingBool("general", "pause_together", m_PauseTogether);
-    SetSettingBool("general", "auto_reconnect", m_AutoReconnect);
-    SetSettingBool("general", "show_radar", m_ShowRadar);
-    SetSettingBool("general", "sounds", m_Sounds);
-    SetSettingBool("general", "hotkeys", m_Hotkeys);
-    SetSettingBool("general", "start_together", m_WaitForPartner);
-    SetSettingInt("general", "hud_corner", m_HudCorner);
-    SetSettingDouble("general", "hud_scale", m_HudScale);
-    SetSettingDouble("general", "hud_opacity", m_HudOpacity);
-    SetSettingBool("general", "show_compass", m_ShowCompass);
-    SetSettingBool("general", "target_assist", m_TargetAssist);
-    SetSettingBool("general", "streamer_mode", m_Streamer);
-    SetSettingBool("general", "copy_join_code", m_AutoCopyCode);
-    SetSettingBool("general", "feet", m_Feet);
-    SetSettingBool("general", "colour_blind", m_ColourBlind);
-    SetSettingBool("general", "partner_map_no_pause", m_MapNoPause);
-    SetSettingBool("notifications", "kill_feed", m_ToastKillFeed);
-    SetSettingBool("notifications", "challenges", m_ToastChallenges);
-    SetSettingBool("notifications", "partner_alerts", m_ToastAlerts);
-    SetSettingBool("notifications", "chat", m_ToastChat);
-    SetSettingDouble("notifications", "seconds", m_ToastSeconds);
-    SetSettingDouble("general", "overlay_scale", m_OverlayScale);
-    SetSettingDouble("general", "window_scale", m_WindowScale);
-    SetSettingInt("general", "radar_range", m_RadarRange);
-    SetSettingDouble("general", "radar_size", m_RadarSize);
-    SetSettingInt("marks", "per_player", m_MaxMarks);
-    SetSettingInt("marks", "seconds", m_MarkSeconds);
-    SetSettingInt("npcs", "sync_quality", m_SyncQuality);
-    SetSettingInt("general", "colour", static_cast<int64_t>(m_ColourSetting.load()));
+    KeepBool("log", "show_addresses", m_LogAddresses);
+    KeepBool("general", "show_marks", m_ShowMarks);
+    KeepBool("general", "pause_together", m_PauseTogether);
+    KeepBool("general", "auto_reconnect", m_AutoReconnect);
+    KeepBool("general", "show_radar", m_ShowRadar);
+    KeepBool("general", "sounds", m_Sounds);
+    KeepBool("general", "hotkeys", m_Hotkeys);
+    KeepBool("general", "start_together", m_WaitForPartner);
+    KeepInt("general", "hud_corner", m_HudCorner);
+    KeepDouble("general", "hud_scale", m_HudScale);
+    KeepDouble("general", "hud_opacity", m_HudOpacity);
+    KeepBool("general", "show_compass", m_ShowCompass);
+    KeepBool("general", "target_assist", m_TargetAssist);
+    KeepBool("general", "streamer_mode", m_Streamer);
+    KeepBool("general", "copy_join_code", m_AutoCopyCode);
+    KeepBool("general", "feet", m_Feet);
+    KeepBool("general", "colour_blind", m_ColourBlind);
+    KeepBool("general", "partner_map_no_pause", m_MapNoPause);
+    KeepBool("notifications", "kill_feed", m_ToastKillFeed);
+    KeepBool("notifications", "challenges", m_ToastChallenges);
+    KeepBool("notifications", "partner_alerts", m_ToastAlerts);
+    KeepBool("notifications", "chat", m_ToastChat);
+    KeepDouble("notifications", "seconds", m_ToastSeconds);
+    KeepDouble("general", "overlay_scale", m_OverlayScale);
+    KeepDouble("general", "window_scale", m_WindowScale);
+    KeepInt("general", "radar_range", m_RadarRange);
+    KeepDouble("general", "radar_size", m_RadarSize);
+    KeepInt("marks", "per_player", m_MaxMarks);
+    KeepInt("marks", "seconds", m_MarkSeconds);
+    KeepInt("npcs", "detail_sent", m_SyncQuality);
+    KeepBool("guns", "shots", m_ShareShots);
+    KeepBool("guns", "npc_guns", m_ShareNpcGuns);
+    KeepBool("gadgets", "shared", m_ShareGadgets);
+    KeepBool("npcs", "join_fights", m_JoinFights);
+    KeepBool("npcs", "own_eyes", m_OwnEyes);
+    KeepBool("guns", "wounds", m_World.m_ShowWounds);
+    KeepBool("partner", "suit_look", m_World.m_SuitLook);
+    KeepBool("frames", "even_split_screen", m_EvenFrames);
+    KeepInt("frames", "limit", m_FrameLimit);
+    KeepInt("general", "colour", static_cast<int64_t>(m_ColourSetting.load()));
 
     for (int i = 0; i < 8; ++i)
-        SetSetting("quick_messages", ZString(std::string("message" + std::to_string(i + 1))), ZString(std::string(m_QuickBuffers[i])));
+        Keep("quick_messages", "message" + std::to_string(i + 1), m_QuickBuffers[i]);
 
     for (int i = 0; i < Hotkeys::c_Count; ++i) {
         const auto s_Action = static_cast<Hotkeys::Action>(i);
         const std::string s_Name = Hotkeys::Name(Hotkeys::Get(s_Action));
-        SetSetting("hotkeys", ZString(std::string(std::string("key_") + Hotkeys::Describe(s_Action).key)), ZString(std::string(s_Name.empty() ? std::string("OFF") : s_Name)));
+        Keep("hotkeys", std::string("key_") + Hotkeys::Describe(s_Action).key, s_Name.empty() ? std::string("OFF") : s_Name);
     }
 
     std::string s_Recent;
@@ -901,7 +1018,7 @@ void HitmanCoop::SaveSettings() {
     for (const auto& s_Item : m_RecentJoins)
         s_Recent += (s_Recent.empty() ? "" : ";") + s_Item;
 
-    SetSetting("general", "recent_joins", ZString(std::string(s_Recent)));
+    Keep("general", "recent_joins", s_Recent);
 
     Record s_Record;
 
@@ -910,12 +1027,12 @@ void HitmanCoop::SaveSettings() {
         s_Record = m_Record;
     }
 
-    SetSettingInt("record", "missions", s_Record.missions);
-    SetSettingInt("record", "silent_assassins", s_Record.silentAssassins);
-    SetSettingInt("record", "kills", s_Record.kills);
-    SetSettingInt("record", "targets", s_Record.targets);
-    SetSettingInt("record", "knockouts", s_Record.knockouts);
-    SetSettingDouble("record", "seconds_together", s_Record.seconds);
+    KeepInt("record", "missions", s_Record.missions);
+    KeepInt("record", "silent_assassins", s_Record.silentAssassins);
+    KeepInt("record", "kills", s_Record.kills);
+    KeepInt("record", "targets", s_Record.targets);
+    KeepInt("record", "knockouts", s_Record.knockouts);
+    KeepDouble("record", "seconds_together", s_Record.seconds);
 }
 
 void HitmanCoop::RememberJoin(const std::string& p_Address) {
@@ -944,7 +1061,7 @@ bool HitmanCoop::KeyAllowed() const {
 }
 
 std::string HitmanCoop::WindowKey() {
-    const std::string s_Name = Hotkeys::Name(Hotkeys::Get(Hotkeys::Action::OpenWindow));
+    const std::string s_Name = Hotkeys::Words(Hotkeys::Action::OpenWindow);
     return s_Name.empty() ? std::string("~ (then CO-OP)") : s_Name;
 }
 
@@ -1074,13 +1191,13 @@ void HitmanCoop::MarkAimed(double p_Now) {
 bool HitmanCoop::OnTeamEvent(const std::string& p_Name, const std::string& p_Json) {
     const double s_Now = Now();
     const std::string& s_Partner = m_FrameStatus.peerName.empty() ? std::string("Your partner") : m_FrameStatus.peerName;
-    const std::string s_ReadyKey = Hotkeys::Name(Hotkeys::Get(Hotkeys::Action::ReadyCheck));
-    const std::string s_RegroupKey = Hotkeys::Name(Hotkeys::Get(Hotkeys::Action::Regroup));
+    const std::string s_ReadyKey = Hotkeys::Words(Hotkeys::Action::ReadyCheck);
+    const std::string s_RegroupKey = Hotkeys::Words(Hotkeys::Action::Regroup);
 
     if (p_Name == "Coop_ReadyCheck") {
         m_PartnerAskedReadyAt = s_Now;
         m_World.NotifyAs(SdkWorld::ToastKind::Partner, s_Partner + " asks: ready? Press " + (s_ReadyKey.empty() ? std::string("I'm ready") : s_ReadyKey) +
-            " (or the button in CO-OP) when you are.");
+            " (or the button in the co-op menu) when you are.");
         return true;
     }
 
@@ -1116,6 +1233,13 @@ bool HitmanCoop::OnTeamEvent(const std::string& p_Name, const std::string& p_Jso
         return true;
     }
 
+    if (p_Name == "Coop_Pace") {
+        if (coop::PaceNews s_News; coop::DecodePace(p_Json, s_News))
+            m_Pace.Partner(s_News, s_Now);
+
+        return true;
+    }
+
     if (p_Name == "Coop_Clock") {
         if (coop::ClockNews s_News; m_ClockOn && coop::DecodeClock(p_Json, s_News))
             m_Clock.Peer(s_News, s_Now, m_FrameStatus.stats.rttMs / 1000.0);
@@ -1141,7 +1265,7 @@ bool HitmanCoop::OnTeamEvent(const std::string& p_Name, const std::string& p_Jso
     if (p_Name == "Coop_ComeHere") {
         m_World.Pulse();
         m_World.NotifyAs(SdkWorld::ToastKind::Partner, s_Partner + " asks you to come to them: follow the arrow, or press " +
-            (s_RegroupKey.empty() ? std::string("Regroup in CO-OP") : s_RegroupKey) + " to regroup.");
+            (s_RegroupKey.empty() ? std::string("Regroup in the co-op menu") : s_RegroupKey) + " to regroup.");
         return true;
     }
 
@@ -1756,6 +1880,14 @@ void HitmanCoop::ProcessCommands(double p_Now) {
         if (!s_Config.sightTuned)
             s_Config.sightInterval = 0.25;
 
+        // Sync fix 27: who notices whom from the game's own eyes (Eyes.h), not from distance and angle; and whoever
+        // is beside a fight takes part in it, in the game it is in. [npcs] own_eyes, join_fights = false: as before.
+        // (Both are in the menu, and can change while playing: see OnFrameUpdate.)
+        s_Config.sightNative = s_Config.sightTuned && (m_SharedSetting & 16u);
+        s_Config.fightJoinRange = m_SharedSetting & 8u ? s_Config.fightJoinRange : 0.f;
+
+        CoopLog::Fmt(Eyes::Known() ? coop::LogLevel::Info : coop::LogLevel::Warn, "npc", "%s", Eyes::Report().c_str());
+
         m_Session = std::make_unique<coop::Session>(m_World, s_Config);
         m_Relay.reset();
         m_RelayCodeShown = m_RelayFailShown = false;
@@ -1780,7 +1912,7 @@ void HitmanCoop::ProcessCommands(double p_Now) {
             std::unique_ptr<coop::RelaySocket> s_Relay;
 
             if (s_HaveServer)
-                s_Relay = coop::RelaySocket::Host(s_Server, s_ServerError);
+                s_Relay = coop::RelaySocket::Host(s_Server, s_ServerError, &HitmanCoop::Now);
 
             if (s_Relay) {
                 m_Relay = s_Relay->State();
@@ -1792,7 +1924,7 @@ void HitmanCoop::ProcessCommands(double p_Now) {
             }
 
             // And Steam friends, through Steam (invites, Join Game), on a Steam copy.
-            m_Session->Host(std::make_unique<coop::MultiSocket>(std::move(s_Udp), std::move(s_Relay), SteamLink::OpenSocket()));
+            m_Session->Host(std::make_unique<coop::MultiSocket>(coop::LiveSocket::Over(std::move(s_Udp), &HitmanCoop::Now), std::move(s_Relay), SteamLink::OpenSocket()));
         }
         else {
             std::string s_Code;
@@ -1807,7 +1939,7 @@ void HitmanCoop::ProcessCommands(double p_Now) {
                     continue;
                 }
 
-                auto s_Relay = coop::RelaySocket::Join(s_Server, s_Code, s_Error);
+                auto s_Relay = coop::RelaySocket::Join(s_Server, s_Code, s_Error, &HitmanCoop::Now);
 
                 if (s_Relay) {
                     m_Relay = s_Relay->State();
@@ -1829,7 +1961,8 @@ void HitmanCoop::ProcessCommands(double p_Now) {
                 }
             }
             else if (coop::ResolveEndpoint(s_Command.address, coop::kDefaultPort, s_Host, s_Error)) {
-                s_Socket = coop::UdpSocket::Open(0, s_Error);
+                if (auto s_Udp = coop::UdpSocket::Open(0, s_Error))
+                    s_Socket = coop::LiveSocket::Over(std::move(s_Udp), &HitmanCoop::Now);
 
                 // A Tailscale address (100.64.0.0/10) with Tailscale off here: it can only time out.
                 // Said now, instead of a "no answer" ten seconds later.
@@ -1849,7 +1982,33 @@ void HitmanCoop::ProcessCommands(double p_Now) {
     }
 }
 
+// The wait before a frame that keeps the two games of one PC alike, or to the player's own limit (FramePace.h).
+double HitmanCoop::PaceFrame() {
+    const double s_Ready = Now();
+    m_Pace.even = m_SplitScreen && m_EvenFramesSetting;
+    m_Pace.limit = m_FrameLimitSetting;
+    // Only while it runs smoothly: a load goes as fast as it can.
+    const bool s_Loading = m_BusyTold || s_Ready - m_SmoothSince < 1.0;
+    const bool s_Playing = m_World.IsInScene();
+    double s_Least = !s_Loading && m_Pace.limit > 0.0 ? 1.0 / m_Pace.limit : 0.0;
+
+    if (!s_Loading && s_Playing && m_FrameStatus.synced)
+        s_Least = m_Pace.Least();
+
+    // A menu drew 600 to 1600 frames a second while the other game was loading its mission on what was left.
+    if (!s_Loading && !s_Playing && m_SplitScreen)
+        s_Least = std::max(s_Least, 1.0 / 120.0);
+
+    const double s_Waited = FrameWait::Until(m_Grid.Next(s_Ready, s_Least), &HitmanCoop::Now);
+
+    if (m_LastFrame > 0.0 && s_Playing && !s_Loading)
+        m_Pace.Frame(s_Ready + s_Waited - m_LastFrame, s_Waited, s_Ready);
+
+    return s_Waited;
+}
+
 void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
+    m_FrameWaited += PaceFrame();
     std::lock_guard s_Lock(m_SessionMutex);
 
     const double s_Now = Now();
@@ -1862,6 +2021,11 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     m_World.SetFeet(m_FeetSetting);
     m_World.SetMarkRules(m_MarkSecondsSetting.load(), m_MaxMarksSetting.load());
     m_World.m_ListTargets = m_TargetAssistSetting;
+
+    {
+        const uint32_t s_Shared = m_SharedSetting;
+        m_World.SetGearRules(s_Shared & 1u, s_Shared & 2u, s_Shared & 4u);
+    }
 
     {
         const uint32_t s_Filter = m_ToastFilterSetting;
@@ -1890,7 +2054,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
                 m_WhatsNew = s_Notes;
             }
 
-            m_World.Notify(std::string("HITMAN Co-op updated itself to ") + c_ModVersion + ". What's new is on screen, and in CO-OP > About.");
+            m_World.Notify(std::string("HITMAN Co-op updated itself to ") + c_ModVersion + ". What's new is on screen, and in the co-op menu under Help.");
             AppendLog(std::string("update: now ") + c_ModVersion);
             m_Test.Trace(std::string("update: now ") + c_ModVersion + ", what's new: " + s_Notes.substr(0, 200));
         }
@@ -1944,8 +2108,10 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     }
 
     if (SteamLink::Available()) {
-        const bool s_Hosting = m_Session && m_Session->Status().role == coop::SessionRole::Host;
+        // (What the last frame knew of the session: asked for anew each time, it is put together from scratch.)
+        const bool s_Hosting = m_Session && m_FrameStatus.role == coop::SessionRole::Host;
         SteamLink::SetHosting(s_Hosting);
+        SteamLink::SetFriendsWanted(m_OverlayOpen || m_FrameStatus.state != coop::SessionState::Connected);
         SteamLink::Update(s_Now);
 
         // A friend started hosting: said once, while we aren't in a session.
@@ -1953,10 +2119,10 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
             m_World.NotifyAs(SdkWorld::ToastKind::Partner, *s_Host + " is hosting co-op. Press " + WindowKey() + " to join them.");
 
         // Remember a Steam friend we're playing with (listed first next time).
-        if (m_Session && m_Session->Status().state == coop::SessionState::Connected) {
+        if (m_Session && m_FrameStatus.state == coop::SessionState::Connected) {
             uint64_t s_With = 0;
 
-            if (SteamLink::ParseAddress(m_Session->Status().peerAddress, s_With) &&
+            if (SteamLink::ParseAddress(m_FrameStatus.peerAddress, s_With) &&
                 std::find(m_PlayedWith.begin(), m_PlayedWith.end(), s_With) == m_PlayedWith.end()) {
                 m_PlayedWith.insert(m_PlayedWith.begin(), s_With);
 
@@ -2029,44 +2195,19 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         auto& s_Config = m_Session->Config();
         s_Config.npcScanRate = m_SlowMode ? 15.0 : 30.0;
 
-        // How much NPC detail goes to the partner (Settings): less for a slow connection, more for a LAN.
-        // (These overrode Session's own defaults every frame: 0.13.94's "32 NPCs within 50 m" against
-        // moonwalking never reached a game, which kept posing 10 within 35 m. Normal is that now.)
-        // Split-screen / LAN (0.15.0 sync fix 13): 96 NPCs within 90 m. An NPC without a pose walks
-        // on its own legs, on the orders it had when it became a puppet (sliding, moonwalking): with
-        // 40 posed, 250 of Bangkok's 290 puppets did. Split-screen always uses it: both copies are
-        // on one PC, nothing goes over a network.
-        static constexpr struct {
-            double npc, pose;
-            size_t poses;
-            float range;
-        } c_Quality[] = { { 1.0 / 10.0, 1.0 / 8.0, 16, 35.f }, { 1.0 / 15.0, 1.0 / 12.0, 32, 50.f }, { 1.0 / 20.0, 1.0 / 15.0, 40, 60.f },
-            { 1.0 / 20.0, 1.0 / 15.0, 96, 90.f } };
-        const int s_Level = m_SplitScreen ? 3 : std::clamp(m_SyncQualitySetting.load(), 0, 3);
-        const auto& s_Quality = c_Quality[s_Level];
-        s_Config.npcInterval = s_Quality.npc;
-        s_Config.npcPoseInterval = s_Quality.pose;
-        s_Config.npcPoseMax = s_Quality.poses;
-        s_Config.npcPoseRange = s_Quality.range;
-
-        // On one PC (or a LAN) there is no line to spare: every NPC near the partner gets its
-        // animation every round, positions 30 times a second, both players 60. The nearest 8 got
-        // theirs every round and the others every second or third, and an NPC is shown as far
-        // behind as its slowest stream: 200 ms (split-screen logs), 75 with these (0.15.0 sync fix 15).
+        // Who notices whom, and who joins in a fight (Settings).
         {
             static const coop::SessionConfig c_Usual;
-            const bool s_Most = s_Level == 3;
-            s_Config.npcInterval = s_Most ? 1.0 / 30.0 : s_Quality.npc;
-            s_Config.npcPoseInterval = s_Most ? 1.0 / 20.0 : s_Quality.pose;
-            s_Config.npcPoseFullRate = s_Most ? s_Quality.poses : c_Usual.npcPoseFullRate;
-            s_Config.npcPoseNear = s_Most ? 95.f : c_Usual.npcPoseNear;
-            s_Config.npcPoseMid = s_Most ? 95.f : c_Usual.npcPoseMid;
-            s_Config.npcPoseFullBudget = s_Most ? 12 : c_Usual.npcPoseFullBudget;
-            s_Config.npcFarRange = s_Most ? 95.f : c_Usual.npcFarRange;
-            s_Config.npcMoveThreshold = s_Most ? 0.02f : c_Usual.npcMoveThreshold;
-            s_Config.avatarInterval = s_Most ? 1.0 / 60.0 : c_Usual.avatarInterval;
-            s_Config.interpolationMin = s_Most ? 0.06 : c_Usual.interpolationMin;
+            const uint32_t s_Shared = m_SharedSetting;
+            s_Config.sightNative = s_Config.sightTuned && (s_Shared & 16u);
+            s_Config.fightJoinRange = s_Shared & 8u ? c_Usual.fightJoinRange : 0.f;
         }
+
+        // How much detail goes to the partner (coop::ApplyLinkQuality has the numbers). Two games on one PC: all of
+        // it, nothing goes over a line. Otherwise as the line can carry (LinkGrade.h), or as the player set it.
+        // (An NPC without a pose walks on its own legs, on the orders it had when it became a puppet, sliding and
+        // moonwalking: with 40 posed, 250 of Bangkok's 290 puppets did. So as many as the line takes.)
+        s_Config.quality = m_SplitScreen ? 3 : std::clamp(m_SyncQualitySetting.load(), 0, 4);
         UpdatePlayerState();
 
         const float s_Dt = static_cast<float>(std::min(p_UpdateEvent.m_RealTimeDelta.ToSeconds(), 0.25));
@@ -2075,9 +2216,18 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         for (const uint64_t s_Id : m_World.TakeNoiseClaims())
             m_Session->ClaimNpc(s_Id, s_Now, 30.0, "heard something our 47 threw or fired");
 
+        // One that is sick, or was lured somewhere, walks there in one game (0.15.0 sync fix 26).
+        for (const auto& [s_Id, s_Sick] : m_World.TakeErrands())
+            m_Session->NpcErrand(s_Id, s_Sick, s_Now);
+
+        if (!HeroHits::Installed() && m_World.IsInScene())
+            if (const auto s_Player = SDK()->GetLocalPlayer(); s_Player && s_Player.m_pInterfaceRef)
+                HeroHits::Install(s_Player.m_pInterfaceRef, [](void* p_World, const void* p_Hit) { return static_cast<SdkWorld*>(p_World)->HitForPartner(p_Hit); }, &m_World);
+
         // Whatever goes wrong in the session (out of memory, a bug), the game goes on without it.
         try {
             const BlackBox::Scope s_Section("the session's tick");
+            const FrameParts::Part s_Part("session");
             m_Session->Tick(s_Now, s_Dt);
         }
         catch (const std::exception& s_Error) {
@@ -2103,6 +2253,20 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         if (s_JustEntered)
             m_BusyTold = false; // the session told the partner already
     }
+
+    // The level looked through, a little a frame (doors, items, all that is shared by its place in it).
+    if (m_Session && m_Session->Active()) {
+        const bool s_Still = m_Waiting || m_StartHold || GamePause::MenuOpen() || GamePause::Holding();
+        m_World.StepLevel(s_Still ? 0.0 : std::clamp(p_UpdateEvent.m_GameTimeDelta.ToSeconds(), 0.0, 0.25), s_Still);
+    }
+
+    m_ShownFps = static_cast<float>(m_Pace.Fps());
+    m_ShownTheirFps = m_Pace.Known(s_Now) ? static_cast<float>(m_Pace.Theirs().fps) : 0.f;
+    m_ShownHeld = m_Pace.Cap() > 0.0;
+
+    // How fast this game runs, to the other one on this PC (FramePace.h).
+    if (coop::PaceNews s_Pace; m_SplitScreen && m_Session && m_FrameStatus.synced && m_Pace.NewsDue(s_Now, s_Pace))
+        m_Session->SendMissionEvent("Coop_Pace", coop::EncodePace(s_Pace));
 
     if (!m_Session)
         m_FrameStatus = {};
@@ -2158,6 +2322,8 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     if (m_FrameStatus.synced && m_Session)
         for (auto& [s_Name, s_Text] : m_World.TakeOutgoingEvents())
             m_Session->SendMissionEvent(s_Name, s_Text);
+    else
+        m_World.ForgetMoments();
 
     // Shots that hit the partner's stand-in: both are told, once in a while.
     if (const int s_Hits = m_FriendlyHits.exchange(0); s_Hits > 0 && s_Now - m_FriendlyToldAt > 6.0 && m_FrameStatus.synced) {
@@ -2193,8 +2359,16 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         }
     }
 
-    m_World.UpdatePoses();
-    PublishStatus();
+    {
+        const FrameParts::Part s_Part("poses, shots and gadgets");
+        m_World.UpdatePoses();
+    }
+
+    {
+        const FrameParts::Part s_Part("what the menu shows");
+        PublishStatus();
+    }
+
     RunTestChannel(s_Now);
 
     // The frame rate in a mission (a slow PC, or a heavy scene): below about 28 fps for 3 s the mod
@@ -2219,6 +2393,10 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
 
     const double s_ModMs = (Now() - s_Now) * 1000.0;
     m_ModCostMs = static_cast<float>(m_ModCostMs * 0.95 + s_ModMs * 0.05);
+
+    if (const std::string s_Long = FrameParts::EndFrame(s_Now, s_ModMs); !s_Long.empty() && m_World.IsInScene())
+        CoopLog::Write(coop::LogLevel::Info, "hitch", s_Long);
+
     LogPerf(s_Now, s_FrameGap, s_ModMs);
 
     // A heartbeat in the trace (not the log), so the last line before a crash says when it happened.
@@ -2661,9 +2839,9 @@ void HitmanCoop::WatchRelay(double p_Now) {
 
         // On stream, the code isn't shown: it's in the CO-OP window (hidden too) and the clipboard.
         if (m_StreamerSetting)
-            m_World.Notify("Your join code is ready (hidden: streamer mode). Copy it in the CO-OP window.");
+            m_World.Notify("Your join code is ready (hidden: streamer mode). Copy it in the co-op menu.");
         else
-            m_World.Notify("Join code: " + m_Relay->code + ". Your friend types it in their CO-OP window.");
+            m_World.Notify("Join code: " + m_Relay->code + ". Your friend types it in their co-op menu.");
     }
 
     if (m_Relay->phase == coop::RelayState::Phase::Failed && !m_RelayFailShown) {
@@ -2850,6 +3028,7 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, u
         std::memcpy(&s_Bits, p_Data.GetData(), sizeof(s_Bits));
 
     ScriptDice::OnOutputPin(p_Entity.m_pObj, p_PinId);
+    ItemWatch::OnOutputPin(p_Entity.m_pObj, p_PinId);
     WorldScript::OnOutputPin(p_Entity.m_pObj, p_PinId, s_Kind, s_Bits, s_Type);
     return HookResult<bool>(HookAction::Continue());
 }
@@ -2892,6 +3071,13 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnActorHit, IBaseCharacter* th, const SHi
         return HookResult<bool>(HookAction::Return(), false);
     }
 
+    // By a weapon fired here for the partner, or a bomb set off for them: what it does to anyone is decided in
+    // their game (0.15.0 sync fix 26).
+    // (TEST VERSION: a bullet's hit is answered with "yes": the game draws the wound and the blood for one that
+    // was taken. The NPC itself never hears of it, so it hurts no one and nobody reacts.)
+    if (m_World.HitForPartner(&p_HitInfo))
+        return HookResult<bool>(HookAction::Return(), m_World.m_ShowWounds && m_World.BulletForPartner(&p_HitInfo));
+
     // Our 47's hit (a shot, a thrown item, a blow) on an NPC the partner's game runs: here it was a
     // puppet with its AI off, and a knock-out did nothing (seen in tests: an NPC that ignored both a
     // knock-out and a kill). Ours to run from this moment, before the game decides the reaction.
@@ -2915,6 +3101,8 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnFireProjectiles, ZHM5ItemWeapon* th, bo
 
         if (s_Local && th->m_pOwner == s_Local.m_entityRef)
             m_World.OnOwnShot();
+
+        m_World.OnWeaponFired(th);
     }
 
     return HookResult<bool>(HookAction::Continue());

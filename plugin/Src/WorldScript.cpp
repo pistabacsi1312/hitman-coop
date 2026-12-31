@@ -108,6 +108,45 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
     g_PinFilter.Clear();
 }
 
+void WorldScript::AddWatched(const std::vector<Watched>& p_List) {
+    std::unique_lock s_Lock(g_Mutex);
+
+    for (Watched s_Entry : p_List) {
+        if (!s_Entry.object || !s_Entry.key || g_ByObject.contains(s_Entry.object))
+            continue;
+
+        // Named like one that is here already: neither can be told apart in the other game.
+        if (const auto [s_It, s_New] = g_ByKey.emplace(s_Entry.key, s_Entry.object); !s_New) {
+            s_Entry.shared = false;
+
+            if (const auto s_Other = g_ByObject.find(s_It->second); s_Other != g_ByObject.end())
+                s_Other->second.shared = false;
+        }
+
+        const size_t s_Slot = Slot(s_Entry.object);
+        g_Filter[s_Slot >> 3] |= static_cast<uint8_t>(1 << (s_Slot & 7));
+        g_ByObject.emplace(s_Entry.object, s_Entry);
+    }
+
+    g_Any = !g_ByObject.empty();
+}
+
+void WorldScript::DropWatched(const std::vector<void*>& p_Objects) {
+    std::unique_lock s_Lock(g_Mutex);
+
+    for (void* s_Object : p_Objects) {
+        const auto s_It = g_ByObject.find(s_Object);
+
+        if (s_It == g_ByObject.end())
+            continue;
+
+        if (const auto s_Key = g_ByKey.find(s_It->second.key); s_Key != g_ByKey.end() && s_Key->second == s_Object)
+            g_ByKey.erase(s_Key);
+
+        g_ByObject.erase(s_It);
+    }
+}
+
 void WorldScript::Clear() {
     SetWatched({});
 }

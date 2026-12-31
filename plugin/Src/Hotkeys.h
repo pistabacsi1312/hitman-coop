@@ -55,6 +55,8 @@ namespace Hotkeys {
 
     // "CTRL+NUMPAD1", "MIDDLE", "F5"; "" for none.
     std::string Name(const Bind& p_Bind);
+    // The key an action has now, as a player calls it: "Num 1", "Middle mouse", "Ctrl + F5"; "" for none.
+    std::string Words(Action p_Action);
     // The other way round; false (and none) for "OFF", "" or a name it doesn't know.
     bool Parse(const std::string& p_Text, Bind& p_Out);
 

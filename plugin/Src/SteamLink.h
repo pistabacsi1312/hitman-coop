@@ -69,6 +69,11 @@ namespace SteamLink {
 
     // The socket for coop::MultiSocket's Steam transport (endpoints with steamId set). Null when not
     // available. Only one is open at a time.
+// The list of friends, every few seconds, only while somebody may look at it (playing together, once a minute: Steam
+// is asked about each of them, on the game's own thread).
+void SetFriendsWanted(bool p_Wanted);
+// The session's clock, for when a packet came.
+void SetClock(double (*p_Now)());
     std::unique_ptr<coop::IDatagramSocket> OpenSocket();
     // Who we're joining (their session requests are accepted even though we don't host).
     void ExpectPeer(uint64_t p_Id);

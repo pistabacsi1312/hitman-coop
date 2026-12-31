@@ -1,5 +1,7 @@
 #include "CrashGuards.h"
 
+#include "coop/CodeSearch.h"
+
 #include <Windows.h>
 
 #include <atomic>
@@ -159,40 +161,11 @@ namespace {
     }
 
     uintptr_t FindFirst(const char* p_Pattern, uintptr_t p_From, uintptr_t p_To) {
-        std::vector<int> s_Bytes;
-
-        for (const char* c = p_Pattern; *c;) {
-            if (*c == ' ') {
-                ++c;
-                continue;
-            }
-
-            s_Bytes.push_back(c[0] == '?' ? -1 : static_cast<int>(std::strtoul(std::string(c, 2).c_str(), nullptr, 16)));
-            c += 2;
-        }
-
-        if (s_Bytes.empty() || p_To - p_From < s_Bytes.size())
+        if (p_To <= p_From)
             return 0;
 
-        uintptr_t s_Found = 0;
-        const auto* s_Mem = reinterpret_cast<const uint8_t*>(p_From);
-        const size_t s_End = (p_To - p_From) - s_Bytes.size();
-        const int s_First = s_Bytes[0];
-
-        for (size_t i = 0; i <= s_End; ++i) {
-            if (s_First >= 0 && s_Mem[i] != s_First)
-                continue;
-
-            size_t k = 1;
-
-            while (k < s_Bytes.size() && (s_Bytes[k] < 0 || s_Mem[i + k] == s_Bytes[k]))
-                ++k;
-
-            if (k == s_Bytes.size())
-                return p_From + i;
-        }
-
-        return s_Found;
+        const ptrdiff_t s_At = coop::CodePattern(p_Pattern).FirstIn(reinterpret_cast<const uint8_t*>(p_From), p_To - p_From);
+        return s_At < 0 ? 0 : p_From + static_cast<uintptr_t>(s_At);
     }
 
     void Emit(std::vector<uint8_t>& p_Out, std::initializer_list<uint8_t> p_Bytes) { p_Out.insert(p_Out.end(), p_Bytes); }
@@ -499,7 +472,20 @@ int32_t CrashGuards::HighestWanted() { return g_HighestWanted; }
 
 int CrashGuards::Count() { return static_cast<int>(std::size(g_Patches)); }
 
+namespace {
+// What has been looked for, and where it was found.
+std::mutex g_FoundMutex;
+std::unordered_map<std::string, std::vector<uintptr_t>> g_Found;
+}
+
 std::vector<uintptr_t> CrashGuards::FindAll(const char* p_Pattern) {
+    {
+        std::lock_guard s_Lock(g_FoundMutex);
+
+        if (const auto s_It = g_Found.find(p_Pattern); s_It != g_Found.end())
+            return s_It->second;
+    }
+
     std::vector<uintptr_t> s_Found;
     uintptr_t s_From = 0, s_To = 0;
 
@@ -516,6 +502,8 @@ std::vector<uintptr_t> CrashGuards::FindAll(const char* p_Pattern) {
         ++s_At;
     }
 
+    std::lock_guard s_Lock(g_FoundMutex);
+    g_Found.emplace(p_Pattern, s_Found);
     return s_Found;
 }
 

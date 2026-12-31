@@ -2,9 +2,12 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
+#include <utility>
 
 namespace {
     // Every action, its setting, what the Hotkeys tab calls it and its default. The number pad
@@ -28,10 +31,10 @@ namespace {
         { "signal_stop", "Signal: wait", "Signals", "MULTIPLY" },
         { "signal_help", "Signal: help", "Signals", "SUBTRACT" },
         { "signal_look", "Signal: look here", "Signals", "" },
-        { "toggle_hud", "Show / hide the HUD", "Display", "" },
-        { "toggle_radar", "Show / hide the radar", "Display", "" },
+        { "toggle_hud", "Show or hide partner's status", "Display", "" },
+        { "toggle_radar", "Show or hide the radar", "Display", "" },
         { "hide_overlay", "Hide everything (screenshot mode)", "Display", "" },
-        { "open_window", "Open / close the CO-OP window", "Display", "F2" },
+        { "open_window", "Open or close this menu", "Display", "F2" },
     };
 
     std::array<std::atomic<uint32_t>, Hotkeys::c_Count> g_Binds {};
@@ -196,4 +199,39 @@ bool Hotkeys::Capture(Bind& p_Out, bool& p_Cancelled) {
     }
 
     return false;
+}
+
+std::string Hotkeys::Words(Action p_Action) {
+    static constexpr std::pair<const char*, const char*> c_Words[] = {
+        { "NUMPAD", "Num " }, { "DECIMAL", "Num ." }, { "DIVIDE", "Num /" }, { "MULTIPLY", "Num *" }, { "SUBTRACT", "Num -" }, { "ADD", "Num +" },
+        { "MIDDLE", "Middle mouse" }, { "RIGHTMOUSE", "Right mouse" }, { "MOUSE4", "Mouse 4" }, { "MOUSE5", "Mouse 5" }, { "CTRL", "Ctrl" }, { "SHIFT", "Shift" }, { "ALT", "Alt" },
+    };
+    const std::string s_Name = Hotkeys::Name(Hotkeys::Get(p_Action));
+    std::string s_Out;
+
+    // The combination's parts, one by one.
+    for (size_t i = 0; i < s_Name.size();) {
+        const size_t s_Plus = std::min(s_Name.find('+', i), s_Name.size());
+        std::string s_Part = s_Name.substr(i, s_Plus - i);
+        i = s_Plus + 1;
+        bool s_Known = false;
+
+        for (const auto& [s_From, s_To] : c_Words) {
+            const std::string_view s_Is = s_From;
+
+            if (s_Part == s_Is || (s_Is == "NUMPAD" && s_Part.rfind(s_Is, 0) == 0)) {
+                s_Part = s_To + s_Part.substr(s_Is.size());
+                s_Known = true;
+                break;
+            }
+        }
+
+        // Any other word ("PAGEUP") with one capital; letters and F5 as they are.
+        if (!s_Known && s_Part.size() > 1 && std::all_of(s_Part.begin(), s_Part.end(), [](char c) { return c >= 'A' && c <= 'Z'; }))
+            std::transform(s_Part.begin() + 1, s_Part.end(), s_Part.begin() + 1, [](char c) { return static_cast<char>(c - 'A' + 'a'); });
+
+        s_Out += (s_Out.empty() ? "" : " + ") + s_Part;
+    }
+
+    return s_Out;
 }

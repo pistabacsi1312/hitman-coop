@@ -67,3 +67,9 @@ std::string MemoryNote::Read() {
 
     return s_Text;
 }
+
+MemoryNote::Left MemoryNote::Now() {
+    MEMORYSTATUSEX s_System { sizeof(s_System) };
+    GlobalMemoryStatusEx(&s_System);
+    return { s_System.ullAvailPhys / c_GB, s_System.ullAvailPageFile / c_GB };
+}

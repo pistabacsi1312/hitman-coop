@@ -45,8 +45,9 @@ void SetTargetMask(const std::vector<uint8_t>& p_Mask);
 void SetTargetMap(const std::vector<int32_t>& p_Map);
 
 // Extra targets (the partner's takedown victims): each animator is given its pose every frame
-// until cleared. False when all slots are in use.
-bool SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose);
+// until cleared (p_Pose is left holding the last one's memory). False when all slots are in use.
+bool SetPoseFor(void* p_Animator, std::vector<Bone>& p_Pose);
+inline bool SetPoseFor(void* p_Animator, std::vector<Bone>&& p_Pose) { return SetPoseFor(p_Animator, p_Pose); }
 void ClearPoseFor(void* p_Animator);
 // Animators whose own pose is recorded (our NPCs near the partner, sent to them), and the latest.
 void SetWatched(const std::vector<void*>& p_Animators);
